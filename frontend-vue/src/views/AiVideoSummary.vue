@@ -246,7 +246,7 @@
             <div class="detail-text-area" style="padding: 0; overflow: hidden; display: flex; flex-direction: column; position: relative;">
                <FloatingToggle v-model="isEditable" @change="toggleEditable" />
                <div v-show="isEditable" ref="editorRef" style="height: 100%;"></div>
-               <div v-if="!isEditable" class="markdown-body detail-content-scrollable" style="padding: 20px; overflow-y: auto; height: 100%;" v-html="renderedReport"></div>
+               <div v-if="!isEditable" class="markdown-body detail-content-scrollable" style="padding: 20px; overflow-y: auto; height: 100%;" @click="handleMarkdownClick" v-html="renderedReport"></div>
             </div>
           </a-tab-pane>
 
@@ -397,7 +397,7 @@
                           <div class="reasoning-content markdown-body" v-html="renderMarkdown(msg.content)"></div>
                         </details>
                       </div>
-                      <div v-else class="chat-bubble markdown-body" v-if="msg.content" v-html="renderMarkdown(msg.content)"></div>
+                      <div v-else-if="msg.content" class="chat-bubble markdown-body" v-html="renderMarkdown(msg.content)"></div>
                     </div>
                   </div>
                 </div>
@@ -480,8 +480,9 @@ import { useRouter, useRoute } from 'vue-router'
 import { useConfigStore } from '../stores/config'
 import { useHistoryStore } from '../stores/history'
 import { Message } from '@arco-design/web-vue'
-import { marked } from 'marked'
 import { processStreamedOutput, flushStreamBuffer } from '../utils/processStreamedOutput'
+import { escapeHtml, renderSafeMarkdown, renderSafeMarkdownAsync } from '../utils/markdown'
+import { findLatestByTimestamp, normalizeBackendBaseUrl, toWebSocketBaseUrl } from '../utils/backendUrl'
 import ChipLoader from '../components/ChipLoader.vue'
 import MindMap from '../components/MindMap.vue'
 import UVCheckbox from '../components/UVCheckbox.vue'
@@ -491,7 +492,6 @@ import {
   List as IconList,
   Copy as IconCopy,
   Download as IconDownload,
-  File as IconFile,
   Plus as IconPlus,
   Play as IconPlay,
   Pause as IconPause,
@@ -499,7 +499,6 @@ import {
   Share as IconShareInternal,
   Bot as IconRobot,
   ChevronRight as IconChevronRight,
-  Link as IconLink,
   Upload as IconUpload,
   ArrowLeft as IconArrowLeft,
   Workflow as IconWorkflow,
@@ -512,13 +511,8 @@ const router = useRouter()
 const route = useRoute()
 const configStore = useConfigStore()
 const historyStore = useHistoryStore()
-const backendBaseUrl = computed(() => (configStore.backend_base_url || '').replace(/\/+$/, ''))
-const backendWsBaseUrl = computed(() => {
-  const base = backendBaseUrl.value
-  if (base.startsWith('https://')) return base.replace(/^https:/, 'wss:')
-  if (base.startsWith('http://')) return base.replace(/^http:/, 'ws:')
-  return base
-})
+const backendBaseUrl = computed(() => normalizeBackendBaseUrl(configStore.backend_base_url))
+const backendWsBaseUrl = computed(() => toWebSocketBaseUrl(configStore.backend_base_url))
 
 const isViewMode = computed(() => !!(route.query.md5 || route.query.video_md5))
 
@@ -598,79 +592,37 @@ const getCoursewareKey = (item, idx) => `${idx}|${item?.timestamp ?? ''}|${item?
 
 const toggleEditable = (val) => {
   if (val) {
-    // Switch to Edit Mode: Initialize editor if needed and sync content
     nextTick(async () => {
-       if (!editorInstance.value) {
-           await initEditor()
-       } else {
-           // If editor already exists, ensure it has the latest content
-           if (editorInstance.value) {
-              const content = report.value || ''
-              const resolvedContent = resolveMarkdownImages(content)
-              let htmlContent = marked.parse(resolvedContent)
-              if (htmlContent instanceof Promise) htmlContent = await htmlContent
-              editorInstance.value.setContent(htmlContent)
-           }
-       }
+      if (!editorInstance.value) {
+        await initEditor()
+      } else {
+        const htmlContent = await renderSafeMarkdownAsync(resolveMarkdownImages(report.value || ''))
+        editorInstance.value?.setContent(htmlContent)
+      }
     })
-  } else {
-    // Switch to Preview Mode: Update report with content from editor
-    if (editorInstance.value) {
-       // Note: AiEditor.getHtml() or similar is needed. 
-       // Assuming report is the source of truth for preview. 
-       // If we want edits to persist to preview, we need to update 'report'.
-       // However, 'report' is usually markdown. Converting HTML back to Markdown is complex.
-       // If the user wants to see edits in preview, we might need to store the HTML separately or just use the editor's HTML.
-       // Given the user said "restore HTML style or format", and "directly display that kind of markdown content",
-       // maybe they just want the pure view. 
-       // If edits are important, we should try to sync back.
-       // But transforming HTML -> Markdown perfectly is hard without a library like turndown.
-       // For now, let's assume 'report' is the source. If they edit in editor, it might desync if we don't sync back.
-       // But 'report' is also updated by streaming. 
-       // Let's keep it simple: Preview shows 'report' (Markdown source). Edit shows 'AiEditor' (HTML).
-       // If they edit, it won't reflect in Preview unless we sync. 
-       // If the user intention is just "Read-only view of the original markdown", then no sync is needed.
-       // "Convenient to restore html style or format" -> "方便还原 html 的样式或者格式".
-       // Let's assume one-way sync from Report -> Editor for now, unless user asks for save.
-    }
   }
 }
 
 const toggleNotesEditable = (val) => {
   if (val) {
     nextTick(async () => {
-       if (!notesEditorInstance.value) {
-           await initNotesEditor()
-       } else {
-           const content = notesData.value || ''
-           const resolvedContent = resolveMarkdownImages(content)
-           let htmlContent = marked.parse(resolvedContent)
-           if (htmlContent instanceof Promise) htmlContent = await htmlContent
-           notesEditorInstance.value.setContent(htmlContent)
-       }
+      if (!notesEditorInstance.value) {
+        await initNotesEditor()
+      } else {
+        const htmlContent = await renderSafeMarkdownAsync(resolveMarkdownImages(notesData.value || ''))
+        notesEditorInstance.value?.setContent(htmlContent)
+      }
     })
   }
 }
 
 const initEditor = async () => {
-  if (editorInstance.value) return
-  if (!editorRef.value) return
-  
+  if (editorInstance.value || !editorRef.value) return
   try {
     const content = report.value || ''
-    
-    let htmlContent = ''
-    try {
-      const resolvedContent = resolveMarkdownImages(content)
-      const parsed = marked.parse(resolvedContent)
-      htmlContent = parsed instanceof Promise ? await parsed : parsed
-    } catch (err) {
-      console.error('[Debug] marked.parse failed:', err)
-      htmlContent = `<p style="color:red">Markdown render error: ${err.message}</p><pre>${content}</pre>`
-    }
-
+    let htmlContent = await renderSafeMarkdownAsync(resolveMarkdownImages(content))
     if (!htmlContent && content) {
-        htmlContent = `<pre>${content}</pre>`
+      htmlContent = `<pre>${escapeHtml(content)}</pre>`
     }
 
     const editorOptions = {
@@ -704,24 +656,12 @@ const initEditor = async () => {
 }
 
 const initNotesEditor = async () => {
-  if (notesEditorInstance.value) return
-  if (!notesEditorRef.value) return
-  
+  if (notesEditorInstance.value || !notesEditorRef.value) return
   try {
     const content = notesData.value || ''
-    
-    let htmlContent = ''
-    try {
-      const resolvedContent = resolveMarkdownImages(content)
-      const parsed = marked.parse(resolvedContent)
-      htmlContent = parsed instanceof Promise ? await parsed : parsed
-    } catch (err) {
-      console.error('[Debug] marked.parse failed:', err)
-      htmlContent = `<p style="color:red">Markdown render error: ${err.message}</p><pre>${content}</pre>`
-    }
-
+    let htmlContent = await renderSafeMarkdownAsync(resolveMarkdownImages(content))
     if (!htmlContent && content) {
-        htmlContent = `<pre>${content}</pre>`
+      htmlContent = `<pre>${escapeHtml(content)}</pre>`
     }
 
     const notesOptions = {
@@ -756,20 +696,36 @@ const initNotesEditor = async () => {
 
 let updateTimer = null
 let notesUpdateTimer = null
+let activeChatWs = null
+let activeChatRafId = 0
+
+/**
+ * 释放当前聊天的 WebSocket 连接与打字机动画句柄，防止组件卸载或重发导致泄漏。
+ */
+const cleanupChatSession = () => {
+  if (activeChatRafId) {
+    cancelAnimationFrame(activeChatRafId)
+    activeChatRafId = 0
+  }
+  if (activeChatWs) {
+    try {
+      activeChatWs.onopen = null
+      activeChatWs.onmessage = null
+      activeChatWs.onerror = null
+      activeChatWs.onclose = null
+      if (activeChatWs.readyState === WebSocket.OPEN || activeChatWs.readyState === WebSocket.CONNECTING) {
+        activeChatWs.close()
+      }
+    } catch {}
+    activeChatWs = null
+  }
+}
 
 watch(activeRightTab, (newVal) => {
-  if (newVal === 'detail') {
-    if (isEditable.value) {
-      nextTick(() => {
-        initEditor()
-      })
-    }
-  } else if (newVal === 'notes') {
-    if (isNotesEditable.value) {
-      nextTick(() => {
-        initNotesEditor()
-      })
-    }
+  if (newVal === 'detail' && isEditable.value) {
+    nextTick(() => initEditor())
+  } else if (newVal === 'notes' && isNotesEditable.value) {
+    nextTick(() => initNotesEditor())
   }
 })
 
@@ -779,14 +735,12 @@ watch(report, (newVal) => {
     updateTimer = setTimeout(async () => {
       try {
         if (!editorInstance.value) return
-        const resolved = resolveMarkdownImages(newVal || '')
-        let html = marked.parse(resolved)
-        if (html instanceof Promise) html = await html
+        const html = await renderSafeMarkdownAsync(resolveMarkdownImages(newVal || ''))
         editorInstance.value.setContent(html)
       } catch (e) {
         console.warn('Editor update skipped:', e)
       }
-    }, 300) // Throttle updates to 300ms
+    }, 300)
   }
 })
 
@@ -796,9 +750,7 @@ watch(notesData, (newVal) => {
     notesUpdateTimer = setTimeout(async () => {
       try {
         if (!notesEditorInstance.value) return
-        const resolved = resolveMarkdownImages(newVal || '')
-        let html = marked.parse(resolved)
-        if (html instanceof Promise) html = await html
+        const html = await renderSafeMarkdownAsync(resolveMarkdownImages(newVal || ''))
         notesEditorInstance.value.setContent(html)
       } catch (e) {
         console.warn('Notes Editor update skipped:', e)
@@ -810,6 +762,12 @@ watch(notesData, (newVal) => {
 onUnmounted(() => {
   if (updateTimer) clearTimeout(updateTimer)
   if (notesUpdateTimer) clearTimeout(notesUpdateTimer)
+  cleanupChatSession()
+  if (videoUrl.value && typeof videoUrl.value === 'string' && videoUrl.value.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(videoUrl.value)
+    } catch {}
+  }
   if (editorInstance.value) {
     editorInstance.value.destroy()
     editorInstance.value = null
@@ -929,42 +887,6 @@ const handleGenerateNotes = async () => {
   }
 }
 
-const handleGenerateCourseware = async () => {
-    if (!videoPath.value) {
-        Message.warning('请先完成视频分析')
-        return
-    }
-    
-    coursewareLoading.value = true
-    activeRightTab.value = 'courseware'
-    coursewareData.value = []
-    
-    try {
-        const config = buildConfig()
-        const response = await fetch('http://localhost:8999/generate_courseware', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                video_filename: videoPath.value,
-                config: config
-            })
-        })
-        
-        if (!response.ok) {
-            const errorData = await response.json().catch(() => ({}))
-            throw new Error(errorData.detail || response.statusText)
-        }
-        
-        const data = await response.json()
-        coursewareData.value = data.images
-        Message.success('课件提取成功')
-    } catch (e) {
-        Message.error(e.message || '课件提取失败')
-    } finally {
-        coursewareLoading.value = false
-    }
-}
-
 const handleGenerateMindmap = async () => {
   if (!transcriptData.value || !transcriptData.value.length) {
     Message.warning('请先完成视频分析生成字幕')
@@ -1010,33 +932,14 @@ const handleGenerateMindmap = async () => {
 // Computed
 const renderedReport = computed(() => {
   if (!report.value) return ''
-  // Use resolveMarkdownImages to ensure image URLs are correct
   const resolved = resolveMarkdownImages(report.value)
   const linkedReport = resolved.replace(/(\d{2}:\d{2}:\d{2})/g, '[$1](timestamp:$1)')
-  return marked.parse(linkedReport, { gfm: true, breaks: true })
+  return renderSafeMarkdown(linkedReport)
 })
 
-
-
-const renderChatMarkdown = (content) => {
-  if (!content) return ''
-  return marked.parse(content)
-}
-
 const activeSegment = computed(() => {
-  if (!analysisData.value || !analysisData.value.segments || !analysisData.value.segments.length) return null
-  
-  const segments = analysisData.value.segments
-  let current = null
-  
-  for (let i = 0; i < segments.length; i++) {
-    if (currentTime.value >= segments[i].timestamp) {
-      current = segments[i]
-    } else {
-      break
-    }
-  }
-  return current
+  const segments = analysisData.value?.segments
+  return findLatestByTimestamp(segments, currentTime.value)
 })
 
 const decodeTitle = (s) => {
@@ -1093,31 +996,10 @@ const formattedTranscriptParagraphs = computed(() => {
 })
 
 const currentSubtitle = computed(() => {
-  if (!transcriptData.value.length) return ''
-  let current = ''
-  for (let i = 0; i < transcriptData.value.length; i++) {
-    if (currentTime.value >= transcriptData.value[i].timestamp) {
-      current = transcriptData.value[i].text
-    } else {
-      break
-    }
-  }
-  return current
+  return findLatestByTimestamp(transcriptData.value, currentTime.value)?.text || ''
 })
 
-
-const renderMarkdown = (text) => {
-    try {
-      const resolvedText = resolveMarkdownImages(text)
-      return marked.parse(resolvedText || '', { 
-        gfm: true,
-        breaks: true 
-      })
-    } catch (e) {
-      console.error('Markdown rendering failed:', e)
-      return text
-    }
-  }
+const renderMarkdown = (text) => renderSafeMarkdown(resolveMarkdownImages(text || ''))
 
 const normalizeMarkdownPreview = (text) => {
   const raw = String(text ?? '')
@@ -1128,16 +1010,7 @@ const normalizeMarkdownPreview = (text) => {
 const renderMarkdownPreview = (text) => renderMarkdown(normalizeMarkdownPreview(text))
 
 const currentSubtitleEn = computed(() => {
-  if (!translatedTranscriptData.value.length) return ''
-  let current = ''
-  for (let i = 0; i < translatedTranscriptData.value.length; i++) {
-    if (currentTime.value >= translatedTranscriptData.value[i].timestamp) {
-      current = translatedTranscriptData.value[i].text
-    } else {
-      break
-    }
-  }
-  return current
+  return findLatestByTimestamp(translatedTranscriptData.value, currentTime.value)?.text || ''
 })
 
 
@@ -1153,12 +1026,6 @@ const subtitleLines = computed(() => {
 // Methods
 const goHome = () => {
   router.push({ name: 'Dashboard' })
-}
-
-const handleLocalVideoUpload = (_, fileItem) => {
-  const file = fileItem.file
-  if (!file) return
-  setLocalVideoFile(file)
 }
 
 const openLocalVideoPicker = () => {
@@ -1631,10 +1498,78 @@ watch(
 )
 
 const readSseResponse = async (response) => {
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '')
+    throw new Error(errText || `请求失败 (HTTP ${response.status})`)
+  }
   if (!response.body) throw new Error('ReadableStream not supported')
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
+
+  const handleParsedLine = (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let data = null
+    try {
+      data = JSON.parse(trimmed)
+    } catch (e) {
+      console.error('Error parsing line:', trimmed, e)
+      return
+    }
+    if (data.status === 'progress') {
+      progressMsg.value = data.message
+      if (data.message.includes('视频上传成功') || data.message.includes('视频加载成功')) progressPercent.value = 5
+      else if (data.message.includes('快速抽取音频流')) progressPercent.value = 10
+      else if (data.message.includes('音频提取')) progressPercent.value = 15
+      else if (data.message.includes('加载 Whisper 模型')) progressPercent.value = 20
+      else if (data.message.includes('正在进行 ASR 加速转录')) progressPercent.value = 30
+      else if (data.message.includes('转录完成')) progressPercent.value = 50
+      else if (data.message.includes('ASR 转录')) progressPercent.value = 55
+      else if (data.message.includes('发送给 LLM')) progressPercent.value = 60
+      else if (data.message.includes('LLM 分析')) progressPercent.value = 75
+      else if (data.message.includes('并行截取')) progressPercent.value = 80
+      else if (data.message.includes('并行截图')) progressPercent.value = 85
+      else if (data.message.includes('生成最终 Markdown')) progressPercent.value = 90
+    } else if (data.status === 'success') {
+      report.value = data.report
+      analysisData.value = data.data
+      if (analysisData.value?.media_type === 'audio') {
+        mediaType.value = 'audio'
+        if (activeRightTab.value === 'courseware') activeRightTab.value = 'transcript'
+      } else if (analysisData.value?.media_type === 'video') {
+        mediaType.value = 'video'
+      }
+      if (analysisData.value?.segments && Array.isArray(analysisData.value.segments)) {
+        analysisData.value.segments.forEach((seg) => {
+          if (seg.image_url) seg.image_url = resolveUrl(seg.image_url)
+        })
+        analysisData.value.segments.sort((a, b) => a.timestamp - b.timestamp)
+      }
+      if (!videoFile.value && data.video_url) {
+        videoUrl.value = resolveUrl(data.video_url)
+      }
+      videoPath.value = data.object_key || data.video_path || ''
+      if (data.video_md5) videoMd5.value = String(data.video_md5 || '').trim().toLowerCase()
+
+      if (data.data?.raw_transcript) {
+        const lines = data.data.raw_transcript.split('\n')
+        transcriptData.value = lines
+          .map((raw) => {
+            const match = raw.match(/^\[(\d+(?:\.\d+)?)s\] (.*)$/)
+            return match ? { timestamp: parseFloat(match[1]), text: match[2] } : null
+          })
+          .filter(Boolean)
+      }
+
+      progressMsg.value = 'Analysis completed!'
+      progressPercent.value = 100
+      Message.success('Analysis completed!')
+    } else if (data.status === 'error') {
+      // 业务错误在 JSON.parse 外部抛出，避免被解析异常 catch 吞掉
+      throw new Error(data.message || '分析失败')
+    }
+  }
 
   let buffer = ''
   while (true) {
@@ -1644,72 +1579,13 @@ const readSseResponse = async (response) => {
     buffer += decoder.decode(value, { stream: true })
     const lines = buffer.split('\n')
     buffer = lines.pop() || ''
-
     for (const line of lines) {
-      if (!line.trim()) continue
-      try {
-        const data = JSON.parse(line)
-        if (data.status === 'progress') {
-          progressMsg.value = data.message
-          if (data.message.includes('视频上传成功') || data.message.includes('视频加载成功')) progressPercent.value = 5
-          else if (data.message.includes('快速抽取音频流')) progressPercent.value = 10
-          else if (data.message.includes('音频提取')) progressPercent.value = 15
-          else if (data.message.includes('加载 Whisper 模型')) progressPercent.value = 20
-          else if (data.message.includes('正在进行 ASR 加速转录')) progressPercent.value = 30
-          else if (data.message.includes('转录完成')) progressPercent.value = 50
-          else if (data.message.includes('ASR 转录')) progressPercent.value = 55
-          else if (data.message.includes('发送给 LLM')) progressPercent.value = 60
-          else if (data.message.includes('LLM 分析')) progressPercent.value = 75
-          else if (data.message.includes('并行截取')) progressPercent.value = 80
-          else if (data.message.includes('并行截图')) progressPercent.value = 85
-          else if (data.message.includes('生成最终 Markdown')) progressPercent.value = 90
-        } else if (data.status === 'success') {
-          report.value = data.report
-          analysisData.value = data.data
-          if (analysisData.value?.media_type === 'audio') {
-            mediaType.value = 'audio'
-            if (activeRightTab.value === 'courseware') activeRightTab.value = 'transcript'
-          } else if (analysisData.value?.media_type === 'video') {
-            mediaType.value = 'video'
-          }
-          if (analysisData.value.segments && Array.isArray(analysisData.value.segments)) {
-            analysisData.value.segments.forEach(seg => {
-              if (seg.image_url) seg.image_url = resolveUrl(seg.image_url)
-            })
-            analysisData.value.segments.sort((a, b) => a.timestamp - b.timestamp)
-          }
-          if (!videoFile.value && data.video_url) {
-            videoUrl.value = resolveUrl(data.video_url)
-          }
-          videoPath.value = data.object_key || data.video_path || ''
-          if (data.video_md5) videoMd5.value = String(data.video_md5 || '').trim().toLowerCase()
-
-          if (data.data.raw_transcript) {
-            const lines = data.data.raw_transcript.split('\n')
-            transcriptData.value = lines
-              .map(line => {
-                const match = line.match(/^\[(\d+(?:\.\d+)?)s\] (.*)$/)
-                if (match) {
-                  return {
-                    timestamp: parseFloat(match[1]),
-                    text: match[2]
-                  }
-                }
-                return null
-              })
-              .filter(item => item !== null)
-          }
-
-          progressMsg.value = 'Analysis completed!'
-          progressPercent.value = 100
-          Message.success('Analysis completed!')
-        } else if (data.status === 'error') {
-          throw new Error(data.message)
-        }
-      } catch (e) {
-        console.error('Error parsing line:', line, e)
-      }
+      handleParsedLine(line)
     }
+  }
+  buffer += decoder.decode()
+  if (buffer.trim()) {
+    handleParsedLine(buffer)
   }
 }
 
@@ -1798,12 +1674,15 @@ const handleDeleteMessage = (index) => {
 }
 
 const handleChatSend = async () => {
+  if (chatLoading.value) return
   const content = chatInput.value.trim()
   if (!content) return
   if (!transcriptData.value.length && !analysisData.value) {
     Message.warning('请先完成视频分析生成字幕')
     return
   }
+
+  cleanupChatSession()
 
   const userMessage = { role: 'user', content }
   chatMessages.value.push(userMessage)
@@ -1813,28 +1692,26 @@ const handleChatSend = async () => {
   chatMessages.value.push(assistantContentMessageRaw)
   const assistantContentMessage = chatMessages.value[chatMessages.value.length - 1]
   let assistantReasoningMessage = null
-   
-   chatLoading.value = true
+
+  chatLoading.value = true
   await nextTick()
   scrollChatToBottom()
 
-  let ws = null
-  // 打字机队列
   const streamQueue = []
   let isTyping = false
   let typingLoopRunning = false
   let currentItem = null
   let currentIndex = 0
-
   const thinkState = { buffer: '', inThink: false }
 
   const startTypingLoop = () => {
     if (typingLoopRunning) return
     typingLoopRunning = true
-    requestAnimationFrame(processQueue)
+    activeChatRafId = requestAnimationFrame(processQueue)
   }
 
   const processQueue = async () => {
+    activeChatRafId = 0
     if (!currentItem && streamQueue.length > 0) {
       currentItem = streamQueue.shift()
       currentIndex = 0
@@ -1847,7 +1724,6 @@ const handleChatSend = async () => {
     }
 
     isTyping = true
-
     const text = currentItem.text || ''
     const remaining = text.length - currentIndex
     const charsPerFrame = streamQueue.length > 20 ? 12 : 6
@@ -1875,18 +1751,18 @@ const handleChatSend = async () => {
 
     await nextTick()
     scrollChatToBottom()
-    requestAnimationFrame(processQueue)
+    activeChatRafId = requestAnimationFrame(processQueue)
   }
 
   try {
-    ws = new WebSocket(`${backendWsBaseUrl.value}/ws/chat`)
-    
+    const ws = new WebSocket(`${backendWsBaseUrl.value}/ws/chat`)
+    activeChatWs = ws
+
     ws.onopen = () => {
-      console.log('WS Connected')
       ws.send(JSON.stringify({
         messages: chatMessages.value
-          .filter(item => item.role === 'user' || (item.role === 'assistant' && item.kind !== 'reasoning'))
-          .filter(item => item !== assistantContentMessage),
+          .filter((item) => item.role === 'user' || (item.role === 'assistant' && item.kind !== 'reasoning'))
+          .filter((item) => item !== assistantContentMessage),
         transcript: getTranscriptContext(),
         summary: getSummaryContext(),
         config: buildConfig(),
@@ -1897,73 +1773,61 @@ const handleChatSend = async () => {
     ws.onmessage = async (event) => {
       const data = event.data
       let payloads = []
-
-      // Attempt to parse one or more JSON objects
       try {
-        const payload = JSON.parse(data)
-        payloads.push(payload)
-      } catch (e) {
-        // Fallback for concatenated JSONs or non-JSON data
-        // Try to split by {"type": pattern which is common in our backend
-        const rawParts = data.split(/(?=\{"type":)/g).filter(p => p.trim())
+        payloads.push(JSON.parse(data))
+      } catch {
+        const rawParts = String(data).split(/(?=\{"type":)/g).filter((p) => p.trim())
         let parsedAny = false
         for (const part of rawParts) {
-            try {
-                payloads.push(JSON.parse(part))
-                parsedAny = true
-            } catch (err) {
-                // Ignore individual parse errors
-            }
+          try {
+            payloads.push(JSON.parse(part))
+            parsedAny = true
+          } catch {}
         }
-        
-        // If we couldn't parse any JSON, treat as raw string
         if (!parsedAny) {
-           if (data === '[DONE]') {
-              flushStreamBuffer(thinkState).forEach(item => streamQueue.push(item))
-              chatLoading.value = false
-              ws.close()
-              startTypingLoop()
-              return
-           }
-           if (typeof data === 'string' && data.startsWith('Error:')) {
-              Message.error(data)
-              chatLoading.value = false
-              ws.close()
-              return
-           }
-           
-           // Treat as raw content
-           processStreamedOutput(String(data), thinkState).forEach(item => streamQueue.push(item))
-           if (!isTyping) startTypingLoop()
-           return
+          if (data === '[DONE]') {
+            flushStreamBuffer(thinkState).forEach((item) => streamQueue.push(item))
+            chatLoading.value = false
+            ws.close()
+            startTypingLoop()
+            return
+          }
+          if (typeof data === 'string' && data.startsWith('Error:')) {
+            Message.error(data)
+            chatLoading.value = false
+            ws.close()
+            return
+          }
+          processStreamedOutput(String(data), thinkState).forEach((item) => streamQueue.push(item))
+          if (!isTyping) startTypingLoop()
+          return
         }
       }
 
-      // Process parsed payloads
       for (const payload of payloads) {
-          if (payload.type === 'done') {
-            flushStreamBuffer(thinkState).forEach(item => streamQueue.push(item))
-            chatLoading.value = false
-            ws.close()
-            startTypingLoop()
-            return
-          }
-          if (payload.type === 'error') {
-            Message.error(payload.message || 'Chat failed')
-            chatLoading.value = false
-            ws.close()
-            return
-          }
-          if (payload.type === 'reasoning' && payload.delta) {
-            streamQueue.push({ type: 'reasoning', text: payload.delta })
-            startTypingLoop()
-            continue
-          }
-          if (payload.type === 'content' && payload.delta) {
-            processStreamedOutput(payload.delta, thinkState).forEach(item => streamQueue.push(item))
-            startTypingLoop()
-            continue
-          }
+        if (payload.type === 'done') {
+          flushStreamBuffer(thinkState).forEach((item) => streamQueue.push(item))
+          chatLoading.value = false
+          ws.close()
+          startTypingLoop()
+          return
+        }
+        if (payload.type === 'error') {
+          Message.error(payload.content || payload.message || 'Chat failed')
+          chatLoading.value = false
+          ws.close()
+          return
+        }
+        if (payload.type === 'reasoning' && payload.delta) {
+          streamQueue.push({ type: 'reasoning', text: payload.delta })
+          startTypingLoop()
+          continue
+        }
+        if (payload.type === 'content' && payload.delta) {
+          processStreamedOutput(payload.delta, thinkState).forEach((item) => streamQueue.push(item))
+          startTypingLoop()
+          continue
+        }
       }
     }
 
@@ -1974,10 +1838,10 @@ const handleChatSend = async () => {
     }
 
     ws.onclose = () => {
+      if (activeChatWs === ws) activeChatWs = null
       chatLoading.value = false
       startTypingLoop()
     }
-
   } catch (error) {
     Message.error(error.message || 'Chat failed')
     chatLoading.value = false
@@ -2133,38 +1997,29 @@ const startAnalysis = async () => {
   report.value = ''
   analysisData.value = null
   
-  // Force refresh config from localStorage
-  const getCfg = (key, storeVal) => {
-      const local = localStorage.getItem(key)
-      return (local !== null && local !== undefined) ? local : storeVal
+  const cleanOpt = (val) => {
+    if (val === null || val === undefined) return null
+    const s = String(val).trim()
+    return !s || s === 'null' || s === 'undefined' ? null : s
   }
-
+  const offsetVal = configStore.capture_offset
   const taskConfig = {
-      openai_api_key: getCfg('openai_api_key', configStore.openai_api_key),
-      openai_base_url: getCfg('openai_base_url', configStore.openai_base_url),
-      llm_model: getCfg('llm_model', configStore.llm_model),
-      ocr_engine: getCfg('ocr_engine', configStore.ocr_engine),
-      vl_model: getCfg('vl_model', configStore.vl_model),
-      vl_base_url: getCfg('vl_base_url', configStore.vl_base_url),
-      vl_api_key: getCfg('vl_api_key', configStore.vl_api_key),
-      model_size: getCfg('model_size', configStore.model_size) || null,
-      device: getCfg('device', configStore.device) || null,
-      compute_type: getCfg('compute_type', configStore.compute_type) || null,
-      capture_offset: (() => {
-          const val = getCfg('capture_offset', configStore.capture_offset)
-          const num = parseFloat(val)
-          return isNaN(num) ? null : num
-      })(),
-      title_preference: titlePreference.value
+    openai_api_key: configStore.openai_api_key || '',
+    openai_base_url: configStore.openai_base_url || '',
+    llm_model: configStore.llm_model || '',
+    ocr_engine: configStore.ocr_engine || 'vl',
+    vl_model: configStore.vl_model || '',
+    vl_base_url: configStore.vl_base_url || '',
+    vl_api_key: configStore.vl_api_key || '',
+    model_size: cleanOpt(configStore.model_size),
+    device: cleanOpt(configStore.device),
+    compute_type: cleanOpt(configStore.compute_type),
+    capture_offset: typeof offsetVal === 'number' && Number.isFinite(offsetVal) ? offsetVal : null,
+    title_preference: titlePreference.value,
   }
 
-  // DEBUG: Check config before sending
-  console.log('>>> Submitting analysis config:', JSON.stringify(taskConfig, null, 2))
   if (!taskConfig.openai_api_key) {
-      Message.warning('未检测到前端 API Key，将使用后端环境变量配置')
-  } else {
-      Message.success('前端 API Key 检测成功，准备分析')
-      console.log('>>> API Key detected:', taskConfig.openai_api_key.substring(0, 8) + '...')
+    Message.warning('未检测到前端 API Key，将使用后端环境变量配置')
   }
 
   try {
@@ -2339,7 +2194,7 @@ const startAnalysis = async () => {
   position: relative;
   width: 100%;
   height: 100%;
-  background-image: url('../assert/bg2.png');
+  background-image: url('../assert/bg2.webp');
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;

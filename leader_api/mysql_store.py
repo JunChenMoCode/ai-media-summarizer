@@ -1,13 +1,23 @@
 import json
 import os
+import threading
 from datetime import datetime
+from urllib.parse import quote_plus
+
+from .config_service import sanitize_config
+
+# 保护数据库引擎与表结构初始化的进程级互斥锁
+_DB_LOCK = threading.Lock()
+# 区分“未传入 parent_id”与“显式设置为根节点 None”的哨兵对象
+_UNSET = object()
 
 
 def _mysql_dsn() -> str:
+    """组装 MySQL SQLAlchemy 连接串，并对用户名和密码进行 URL 编码。"""
     host = (os.getenv("MYSQL_HOST", "") or "127.0.0.1").strip()
     port = int(os.getenv("MYSQL_PORT", "3306") or "3306")
-    user = (os.getenv("MYSQL_USER", "") or "root").strip()
-    password = os.getenv("MYSQL_PASSWORD", "") or "root"
+    user = quote_plus((os.getenv("MYSQL_USER", "") or "root").strip())
+    password = quote_plus(os.getenv("MYSQL_PASSWORD", "") or "root")
     db = (os.getenv("MYSQL_DATABASE", "") or "zongjie").strip()
     return f"mysql+pymysql://{user}:{password}@{host}:{port}/{db}?charset=utf8mb4"
 
@@ -24,25 +34,29 @@ _INITED = False
 
 
 def mysql_engine():
+    """线程安全地创建并复用 SQLAlchemy Engine 连接池。"""
     global _ENGINE
     if _ENGINE is not None:
         return _ENGINE
-    try:
-        from sqlalchemy import create_engine
-    except Exception as e:
-        raise RuntimeError("缺少 sqlalchemy 依赖，请先安装 requirements.txt") from e
-    try:
-        import pymysql  # noqa: F401
-    except Exception as e:
-        raise RuntimeError("缺少 pymysql 依赖，请先安装 requirements.txt") from e
+    with _DB_LOCK:
+        if _ENGINE is not None:
+            return _ENGINE
+        try:
+            from sqlalchemy import create_engine
+        except Exception as e:
+            raise RuntimeError("缺少 sqlalchemy 依赖，请先安装 requirements.txt") from e
+        try:
+            import pymysql  # noqa: F401
+        except Exception as e:
+            raise RuntimeError("缺少 pymysql 依赖，请先安装 requirements.txt") from e
 
-    _ENGINE = create_engine(
-        _mysql_dsn(),
-        pool_pre_ping=True,
-        pool_recycle=3600,
-        future=True,
-    )
-    return _ENGINE
+        _ENGINE = create_engine(
+            _mysql_dsn(),
+            pool_pre_ping=True,
+            pool_recycle=3600,
+            future=True,
+        )
+        return _ENGINE
 
 
 def _mysql_db_name() -> str:
@@ -69,7 +83,28 @@ def _column_exists(conn, table_name: str, column_name: str) -> bool:
     return bool(row)
 
 
+def _index_exists(conn, table_name: str, index_name: str) -> bool:
+    """检查指定数据表是否已存在目标索引，避免重复创建报错。"""
+    from sqlalchemy import text
+
+    row = conn.execute(
+        text(
+            """
+            SELECT 1
+            FROM information_schema.statistics
+            WHERE table_schema = :db
+            AND table_name = :table
+            AND index_name = :idx
+            LIMIT 1
+            """
+        ),
+        {"db": _mysql_db_name(), "table": table_name, "idx": index_name},
+    ).first()
+    return bool(row)
+
+
 def _migrate_schema(conn) -> None:
+    """增量补齐历史库缺失字段及高频查询索引。"""
     from sqlalchemy import text
 
     alters: list[str] = []
@@ -89,100 +124,118 @@ def _migrate_schema(conn) -> None:
     if not _column_exists(conn, "media_artifacts", "meta_json"):
         alters.append("ALTER TABLE media_artifacts ADD COLUMN meta_json JSON NULL AFTER content_json")
 
+    # 补齐列表排序、分类筛选、标签聚合与任务队列分页所需的关键索引
+    if not _index_exists(conn, "media_artifacts", "idx_media_artifacts_type_asset"):
+        alters.append("CREATE INDEX idx_media_artifacts_type_asset ON media_artifacts (artifact_type, asset_id, artifact_version)")
+    if not _index_exists(conn, "media_assets", "idx_media_assets_updated_at"):
+        alters.append("CREATE INDEX idx_media_assets_updated_at ON media_assets (updated_at)")
+    if not _index_exists(conn, "media_assets", "idx_media_assets_folder_updated"):
+        alters.append("CREATE INDEX idx_media_assets_folder_updated ON media_assets (folder_id, updated_at)")
+    if not _index_exists(conn, "task_queue", "idx_task_queue_created_at"):
+        alters.append("CREATE INDEX idx_task_queue_created_at ON task_queue (created_at)")
+
     for stmt in alters:
         conn.execute(text(stmt))
 
 
 def mysql_init() -> None:
+    """线程安全地初始化全部表结构与索引。"""
     global _INITED
     if _INITED:
         return
-    if not mysql_enabled():
+    with _DB_LOCK:
+        if _INITED:
+            return
+        if not mysql_enabled():
+            _INITED = True
+            return
+
+        from sqlalchemy import text
+
+        engine = mysql_engine()
+        ddl = [
+            """
+            CREATE TABLE IF NOT EXISTS app_config (
+              id INT NOT NULL PRIMARY KEY,
+              config_json JSON NULL,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS media_folders (
+              id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+              parent_id BIGINT UNSIGNED NULL,
+              name VARCHAR(255) NOT NULL,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              KEY idx_media_folders_parent_id (parent_id),
+              CONSTRAINT fk_media_folders_parent_id FOREIGN KEY (parent_id) REFERENCES media_folders(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS media_assets (
+              id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+              md5 CHAR(32) NOT NULL,
+              asset_type VARCHAR(32) NOT NULL DEFAULT '',
+              mime_type VARCHAR(128) NULL,
+              display_name VARCHAR(255) NULL,
+              is_read TINYINT(1) NOT NULL DEFAULT 0,
+              folder_id BIGINT UNSIGNED NULL,
+              media_type VARCHAR(16) NOT NULL DEFAULT '',
+              source_kind VARCHAR(16) NOT NULL DEFAULT '',
+              source_ref VARCHAR(1024) NULL,
+              meta_json JSON NULL,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              UNIQUE KEY uq_media_assets_md5 (md5),
+              KEY idx_media_assets_folder_id (folder_id),
+              KEY idx_media_assets_updated_at (updated_at),
+              KEY idx_media_assets_folder_updated (folder_id, updated_at),
+              CONSTRAINT fk_media_assets_folder_id FOREIGN KEY (folder_id) REFERENCES media_folders(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS media_artifacts (
+              id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+              asset_id BIGINT UNSIGNED NOT NULL,
+              artifact_type VARCHAR(32) NOT NULL,
+              artifact_version INT NOT NULL DEFAULT 1,
+              content_text LONGTEXT NULL,
+              content_json JSON NULL,
+              meta_json JSON NULL,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              UNIQUE KEY uq_media_artifacts_asset_type_ver (asset_id, artifact_type, artifact_version),
+              KEY idx_media_artifacts_asset_id (asset_id),
+              KEY idx_media_artifacts_type_asset (artifact_type, asset_id, artifact_version),
+              CONSTRAINT fk_media_artifacts_asset_id FOREIGN KEY (asset_id) REFERENCES media_assets(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS task_queue (
+              id VARCHAR(36) NOT NULL PRIMARY KEY,
+              url TEXT NOT NULL,
+              task_type VARCHAR(32) NOT NULL DEFAULT 'video',
+              status VARCHAR(32) NOT NULL DEFAULT 'pending',
+              progress INT NOT NULL DEFAULT 0,
+              created_at DOUBLE NOT NULL,
+              result_json JSON NULL,
+              error_msg TEXT NULL,
+              config_json JSON NULL,
+              logs_json JSON NULL,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              KEY idx_task_queue_created_at (created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+        ]
+
+        with engine.begin() as conn:
+            for stmt in ddl:
+                conn.execute(text(stmt))
+            _migrate_schema(conn)
+
         _INITED = True
-        return
-
-    from sqlalchemy import text
-
-    engine = mysql_engine()
-    ddl = [
-        """
-        CREATE TABLE IF NOT EXISTS app_config (
-          id INT NOT NULL PRIMARY KEY,
-          config_json JSON NULL,
-          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS media_folders (
-          id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-          parent_id BIGINT UNSIGNED NULL,
-          name VARCHAR(255) NOT NULL,
-          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          KEY idx_media_folders_parent_id (parent_id),
-          CONSTRAINT fk_media_folders_parent_id FOREIGN KEY (parent_id) REFERENCES media_folders(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS media_assets (
-          id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-          md5 CHAR(32) NOT NULL,
-          asset_type VARCHAR(32) NOT NULL DEFAULT '',
-          mime_type VARCHAR(128) NULL,
-          display_name VARCHAR(255) NULL,
-          is_read TINYINT(1) NOT NULL DEFAULT 0,
-          folder_id BIGINT UNSIGNED NULL,
-          media_type VARCHAR(16) NOT NULL DEFAULT '',
-          source_kind VARCHAR(16) NOT NULL DEFAULT '',
-          source_ref VARCHAR(1024) NULL,
-          meta_json JSON NULL,
-          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_media_assets_md5 (md5),
-          KEY idx_media_assets_folder_id (folder_id),
-          CONSTRAINT fk_media_assets_folder_id FOREIGN KEY (folder_id) REFERENCES media_folders(id) ON DELETE SET NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS media_artifacts (
-          id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-          asset_id BIGINT UNSIGNED NOT NULL,
-          artifact_type VARCHAR(32) NOT NULL,
-          artifact_version INT NOT NULL DEFAULT 1,
-          content_text LONGTEXT NULL,
-          content_json JSON NULL,
-          meta_json JSON NULL,
-          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_media_artifacts_asset_type_ver (asset_id, artifact_type, artifact_version),
-          KEY idx_media_artifacts_asset_id (asset_id),
-          CONSTRAINT fk_media_artifacts_asset_id FOREIGN KEY (asset_id) REFERENCES media_assets(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS task_queue (
-          id VARCHAR(36) NOT NULL PRIMARY KEY,
-          url TEXT NOT NULL,
-          task_type VARCHAR(32) NOT NULL DEFAULT 'video',
-          status VARCHAR(32) NOT NULL DEFAULT 'pending',
-          progress INT NOT NULL DEFAULT 0,
-          created_at DOUBLE NOT NULL,
-          result_json JSON NULL,
-          error_msg TEXT NULL,
-          config_json JSON NULL,
-          logs_json JSON NULL,
-          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        """,
-    ]
-
-    with engine.begin() as conn:
-        for stmt in ddl:
-            conn.execute(text(stmt))
-        _migrate_schema(conn)
-
-    _INITED = True
 
 
 def _json_or_none(v):
@@ -195,13 +248,8 @@ def _json_or_none(v):
 
 
 def _sanitize_config(config: dict) -> dict:
-    if not isinstance(config, dict):
-        return {}
-    clean = dict(config)
-    for k in ("openai_api_key", "vl_api_key"):
-        if k in clean:
-            clean[k] = ""
-    return clean
+    """兼容旧调用方，委托给 config_service.sanitize_config 移除全部敏感密钥。"""
+    return sanitize_config(config)
 
 
 def save_app_config(config: dict) -> None:
@@ -409,7 +457,11 @@ def append_artifact_event_by_md5(
                 "meta_json": meta_json,
             },
         )
-        asset_id = conn.execute(text("SELECT id FROM media_assets WHERE md5=:md5"), {"md5": md5}).scalar_one()
+        # 对父资产行加排他锁，防止并发事件写入同一 artifact_version 触发唯一键冲突
+        asset_id = conn.execute(
+            text("SELECT id FROM media_assets WHERE md5=:md5 FOR UPDATE"),
+            {"md5": md5},
+        ).scalar_one()
         max_ver = conn.execute(
             text(
                 """
@@ -464,7 +516,9 @@ def load_latest_by_md5(video_md5: str) -> dict | None:
         asset = conn.execute(
             text(
                 """
-                SELECT id, md5, media_type, source_kind, source_ref, meta_json, created_at, updated_at
+                SELECT
+                  id, md5, asset_type, mime_type, display_name, is_read, folder_id,
+                  media_type, source_kind, source_ref, meta_json, created_at, updated_at
                 FROM media_assets
                 WHERE md5=:md5
                 """
@@ -529,10 +583,13 @@ def load_latest_by_md5(video_md5: str) -> dict | None:
             "asset_type": asset.get("asset_type", ""),
             "mime_type": asset.get("mime_type"),
             "display_name": asset.get("display_name"),
+            "is_read": bool(asset.get("is_read") or 0),
+            "folder_id": asset.get("folder_id"),
             "media_type": asset["media_type"],
             "source_kind": asset["source_kind"],
             "source_ref": asset["source_ref"],
             "meta": mj_asset,
+            "meta_json": mj_asset,
             "created_at": str(asset["created_at"]),
             "updated_at": str(asset["updated_at"]),
         },
@@ -599,6 +656,7 @@ def list_assets_with_artifact(
     where_sql = " AND ".join(where_clauses)
 
     with engine.begin() as conn:
+        # 仅关联每个资产同一 artifact_type 的最新版本，避免多版本产物导致列表重复行
         rows = conn.execute(
             text(
                 f"""
@@ -617,7 +675,16 @@ def list_assets_with_artifact(
                   a.updated_at,
                   ar.content_json
                 FROM media_assets a
-                JOIN media_artifacts ar ON ar.asset_id = a.id
+                JOIN (
+                  SELECT asset_id, MAX(artifact_version) AS max_version
+                  FROM media_artifacts
+                  WHERE artifact_type = :artifact_type
+                  GROUP BY asset_id
+                ) latest ON latest.asset_id = a.id
+                JOIN media_artifacts ar
+                  ON ar.asset_id = latest.asset_id
+                 AND ar.artifact_type = :artifact_type
+                 AND ar.artifact_version = latest.max_version
                 WHERE {where_sql}
                 ORDER BY a.updated_at DESC
                 LIMIT :limit OFFSET :offset
@@ -634,6 +701,10 @@ def list_assets_with_artifact(
                 cj = json.loads(cj)
             except Exception:
                 pass
+
+        # 列表接口剔除巨型原始字幕文本，显著降低内存占用与网络传输体积
+        if isinstance(cj, dict) and "raw_transcript" in cj:
+            cj = {k: v for k, v in cj.items() if k != "raw_transcript"}
 
         mj = r.get("meta_json")
         if isinstance(mj, str):
@@ -719,6 +790,10 @@ def move_asset_to_folder(video_md5: str, folder_id: int | None) -> bool:
 
 
 def get_all_analysis_tags() -> list[dict]:
+    """
+    聚合所有分析结果的标签词频。
+    通过 MySQL JSON_EXTRACT 仅拉取 $.tags 字段，避免将全库巨型字幕 JSON 载入 Python 内存。
+    """
     if not mysql_enabled():
         return []
     mysql_init()
@@ -730,35 +805,31 @@ def get_all_analysis_tags() -> list[dict]:
         rows = conn.execute(
             text(
                 """
-                SELECT content_json
+                SELECT JSON_EXTRACT(content_json, '$.tags') AS tags_json
                 FROM media_artifacts
                 WHERE artifact_type = 'ai_analysis'
+                  AND JSON_EXTRACT(content_json, '$.tags') IS NOT NULL
                 """
             )
         ).mappings().all()
 
-    tag_counts = {}
+    tag_counts: dict[str, int] = {}
     for r in rows:
-        cj = r["content_json"]
-        if isinstance(cj, str):
+        tags = r["tags_json"]
+        if isinstance(tags, str):
             try:
-                cj = json.loads(cj)
+                tags = json.loads(tags)
             except Exception:
                 continue
 
-        if isinstance(cj, dict):
-            tags = cj.get("tags")
-            if isinstance(tags, list):
-                for t in tags:
-                    if isinstance(t, str):
-                        t_str = t.strip()
-                        if t_str:
-                            tag_counts[t_str] = tag_counts.get(t_str, 0) + 1
-    
-    result = [
-        {"name": k, "value": v}
-        for k, v in tag_counts.items()
-    ]
+        if isinstance(tags, list):
+            for t in tags:
+                if isinstance(t, str):
+                    t_str = t.strip()
+                    if t_str:
+                        tag_counts[t_str] = tag_counts.get(t_str, 0) + 1
+
+    result = [{"name": k, "value": v} for k, v in tag_counts.items()]
     result.sort(key=lambda x: x["value"], reverse=True)
     return result
 
@@ -809,33 +880,64 @@ def list_folders() -> list[dict]:
     ]
 
 
-def update_folder(folder_id: int, name: str | None = None, parent_id: int | None = None) -> bool:
+def _creates_folder_cycle(conn, folder_id: int, target_parent_id: int | None) -> bool:
+    """
+    沿父节点链向上遍历，判断将 folder_id 挂载到 target_parent_id 下是否形成自环或多级环。
+    """
+    if target_parent_id is None:
+        return False
+    if target_parent_id == folder_id:
+        return True
+
+    from sqlalchemy import text
+
+    visited: set[int] = {folder_id}
+    current_id: int | None = target_parent_id
+    while current_id is not None:
+        if current_id in visited:
+            return True
+        visited.add(current_id)
+        row = conn.execute(
+            text("SELECT parent_id FROM media_folders WHERE id = :id"),
+            {"id": current_id},
+        ).first()
+        if not row:
+            return False
+        current_id = row[0]
+    return False
+
+
+def update_folder(folder_id: int, name: str | None = None, parent_id: int | None | object = _UNSET) -> bool:
+    """
+    更新分类名称或父分类。
+    支持将 parent_id 显式传为 None 以移回根目录，并校验防止多级循环引用。
+    """
     if not mysql_enabled():
         return False
     mysql_init()
-    
+
     from sqlalchemy import text
     engine = mysql_engine()
-    
+
     updates = []
-    params = {"id": folder_id}
-    
+    params: dict = {"id": folder_id}
+
     if name is not None:
         updates.append("name = :name")
         params["name"] = name
-    if parent_id is not None:
-        if parent_id == folder_id:
-             return False
+    if parent_id is not _UNSET:
         updates.append("parent_id = :parent_id")
         params["parent_id"] = parent_id
-        
+
     if not updates:
         return False
-        
+
     updates.append("updated_at = CURRENT_TIMESTAMP")
     sql = f"UPDATE media_folders SET {', '.join(updates)} WHERE id = :id"
-    
+
     with engine.begin() as conn:
+        if parent_id is not _UNSET and _creates_folder_cycle(conn, folder_id, parent_id):
+            raise ValueError("不能将分类移动到自身或其子分类下")
         res = conn.execute(text(sql), params)
         return res.rowcount > 0
 
@@ -1051,10 +1153,10 @@ def db_update_task(
     
     if status is not None:
         updates.append("status = :status")
-        params["status"] = status
+        params["status"] = status.value if hasattr(status, "value") else str(status)
     if progress is not None:
         updates.append("progress = :progress")
-        params["progress"] = progress
+        params["progress"] = int(progress)
     if result is not None:
         updates.append("result_json = CAST(:result_json AS JSON)")
         params["result_json"] = _json_or_none(result)
@@ -1063,7 +1165,7 @@ def db_update_task(
         params["error"] = error
     if logs is not None:
         updates.append("logs_json = CAST(:logs_json AS JSON)")
-        params["logs_json"] = _json_or_none(logs)
+        params["logs_json"] = _json_or_none(logs[-200:])
         
     if not updates:
         return False

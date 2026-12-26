@@ -1,404 +1,328 @@
+"""
+后台异步任务消费 Worker 模块（处理视频/音频与文档批量队列）。
+
+改进要点：
+1. 所有外链下载统一执行安全校验，彻底封堵 file:// 本地文件读取与内网 SSRF；
+2. 补全 process_video_task 对 MinIO 对象路径的支持，且不再重复上传已有 MinIO 原文件；
+3. 记录真实的下载文件后缀、媒体类型与 MIME 类型（修复硬编码 source.mp4 / video/mp4 导致 404）；
+4. 为后台视频任务补全 raw_transcript 与 subtitle_lines 持久化；
+5. 持久化 meta 前统一执行 sanitize_config() 脱敏并移除明文配置打印，杜绝 API Key 泄露；
+6. 关联 task_store 运行句柄支持真取消，全部同步 I/O 下沉线程池并正确关闭 AsyncOpenAI 客户端。
+"""
+
+from __future__ import annotations
+
 import asyncio
+import glob
 import logging
-import traceback
-import json
+import mimetypes
 import os
 import re
 import tempfile
 import uuid
-from urllib.parse import urlparse, unquote
-import shutil
-from .task_store import tasks, queue, TaskStatus
-from .mysql_store import load_app_config
+from urllib.parse import unquote, urlparse
+
+from openai import AsyncOpenAI
+
+from fast_video_summary import FastVideoAnalyzer
+
+from .config_service import build_config_model, load_effective_config_dict, mask_secret_preview, sanitize_config
+from .core import normalize_proxy_url
+from .media_utils import (
+    extract_document_text,
+    extract_tags_from_markdown,
+    file_md5,
+    looks_like_bv_id,
+    sanitize_display_title,
+)
 from .minio_store import (
     extract_job_id_from_object_key,
     minio_download_to_file,
     minio_enabled,
-    minio_object_exists,
-    minio_object_etag_md5,
     minio_object_key,
-    minio_presigned_url,
     minio_upload_tree,
     normalize_video_object_key,
-    minio_remove_folder,
 )
-from .models import AnalyzePathRequest, ConfigModel
-from fast_video_summary import FastVideoAnalyzer
-from .mysql_store import save_artifact_by_md5, _sanitize_config
-from pypdf import PdfReader
-from docx import Document
-from pptx import Presentation
-from openai import AsyncOpenAI
+from .mysql_store import save_artifact_by_md5
+from .security import (
+    ALLOWED_DOCUMENT_EXTS,
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_MEDIA_BYTES,
+    is_allowed_extension,
+    safe_download_to_file,
+    validate_outbound_url,
+)
+from .task_store import (
+    TaskStatus,
+    clear_running_handle,
+    get_task_queue,
+    register_running_handle,
+    tasks,
+)
 
-# Re-use the md5 and download logic from analyze.py
-# Ideally this should be in a shared utility module
-import hashlib
-import urllib.request
 try:
     import yt_dlp
 except ImportError:
     yt_dlp = None
 
-def _file_md5(path: str) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+logger = logging.getLogger(__name__)
 
-def _download_url_to_file(url: str, path: str) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(path, "wb") as out:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
+_AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus"}
+
 
 def _download_video_smart(url: str, output_path: str, progress_callback=None) -> str:
     """
-    Download video using yt-dlp if available and appropriate, otherwise direct download.
-    Returns the actual path of the downloaded file.
+    从受校验的安全外链下载音视频：
+    - 常见视频站点优先使用 yt-dlp；
+    - 其余直链使用带重定向和大小上限校验的 safe_download_to_file。
     """
-    use_ytdlp = False
-    if yt_dlp:
-        # Check for common video sites
-        if any(x in url for x in ["bilibili.com", "youtube.com", "youtu.be", "vimeo.com"]):
-            use_ytdlp = True
-            
+    safe_url = validate_outbound_url(url, allow_minio_host=True)
+    parsed = urlparse(safe_url)
+    host = (parsed.hostname or "").lower()
+
+    use_ytdlp = yt_dlp is not None and any(
+        domain in host for domain in ("bilibili.com", "b23.tv", "youtube.com", "youtu.be", "vimeo.com")
+    )
+
     if use_ytdlp:
-        # Use yt-dlp
         base_path = os.path.splitext(output_path)[0]
-        
+        proxy = normalize_proxy_url(os.getenv("YTDLP_PROXY", "") or os.getenv("YT_DLP_PROXY", ""))
         ydl_opts = {
-            'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-            'outtmpl': base_path + '.%(ext)s',
-            'quiet': True,
-            'no_warnings': True,
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": base_path + ".%(ext)s",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "max_filesize": DEFAULT_MAX_MEDIA_BYTES,
         }
-        
+        if proxy:
+            ydl_opts["proxy"] = proxy
+
         if progress_callback:
-            def hook(d):
-                if d['status'] == 'downloading':
+            def _hook(d):
+                if d.get("status") == "downloading":
                     try:
-                        p = d.get('_percent_str', '0%').replace('%','')
+                        p = str(d.get("_percent_str", "0%")).replace("%", "").strip()
                         progress_callback(float(p))
-                    except:
+                    except Exception:
                         pass
-            ydl_opts['progress_hooks'] = [hook]
+
+            ydl_opts["progress_hooks"] = [_hook]
 
         try:
-            print(f"Attempting yt-dlp download for: {url}")
+            logger.info("使用 yt-dlp 下载视频: %s", safe_url)
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if 'entries' in info:
-                    info = info['entries'][0]
-                
-                ext = info.get('ext', 'mp4')
+                info = ydl.extract_info(safe_url, download=True)
+                if isinstance(info, dict) and "entries" in info and info["entries"]:
+                    info = info["entries"][0]
+
+                ext = (info.get("ext") or "mp4") if isinstance(info, dict) else "mp4"
                 final_path = f"{base_path}.{ext}"
-                
-                # Check likely candidates if exact match missing
                 if not os.path.exists(final_path):
-                    import glob
-                    candidates = glob.glob(f"{base_path}.*")
+                    candidates = [p for p in glob.glob(f"{base_path}.*") if not p.endswith((".part", ".ytdl", ".tmp"))]
                     if candidates:
                         final_path = candidates[0]
-                
                 if os.path.exists(final_path):
                     return final_path
-        except Exception as e:
-            print(f"yt-dlp download failed: {e}, falling back to direct download")
+        except Exception as exc:
+            logger.warning("yt-dlp 下载失败，尝试直链回退: %s", exc)
 
-    # Direct download
-    _download_url_to_file(url, output_path)
+    safe_download_to_file(
+        safe_url,
+        output_path,
+        max_bytes=DEFAULT_MAX_MEDIA_BYTES,
+        timeout=120.0,
+        allow_minio_host=True,
+    )
     return output_path
 
-def _extract_text(file_path: str, ext: str) -> str:
-    text = ""
-    try:
-        if ext == '.pdf':
-            reader = PdfReader(file_path)
-            for page in reader.pages:
-                extracted = page.extract_text()
-                if extracted:
-                    text += extracted + "\n"
-        elif ext in ['.docx', '.doc']:
-            doc = Document(file_path)
-            for para in doc.paragraphs:
-                text += para.text + "\n"
-        elif ext in ['.pptx', '.ppt']:
-            prs = Presentation(file_path)
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text"):
-                        text += shape.text + "\n"
-        elif ext in ['.txt', '.md']:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                text = f.read()
-    except Exception as e:
-        print(f"Error extracting text: {e}")
-        return f"Error extracting text: {str(e)}"
-    return text
 
-def _load_db_config() -> dict:
-    cfg = load_app_config()
-    if not isinstance(cfg, dict) or not cfg:
-        raise RuntimeError("数据库配置为空，请先在前端设置并保存")
-    return cfg
+def _parse_subtitle_lines(raw_transcript: str) -> list[dict]:
+    """将带时间戳的原始字幕文本解析为结构化字幕数组。"""
+    lines: list[dict] = []
+    for ln in str(raw_transcript or "").splitlines():
+        m = re.match(r"^\[(\d+(?:\.\d+)?)s\]\s*(.*)$", ln.strip())
+        if m:
+            lines.append({"timestamp": float(m.group(1)), "text": m.group(2)})
+    return lines
+
 
 async def worker_loop():
-    print(">>> Background worker started and waiting for tasks...")
+    """后台任务队列消费主循环，支持任务取消与异常恢复。"""
+    logger.info("后台任务 Worker 已启动")
+    task_queue = get_task_queue()
+
     while True:
         try:
-            # print("DEBUG: Worker waiting for queue...")
-            task_id = await queue.get()
-            print(f">>> Worker received task: {task_id}")
+            task_id = await task_queue.get()
             task = tasks.get(task_id)
-            
-            if not task:
-                print(f"DEBUG: Task {task_id} not found in store")
-                queue.task_done()
-                continue
-                
-            if task.status == TaskStatus.CANCELLED:
-                print(f"DEBUG: Task {task_id} was cancelled")
-                queue.task_done()
-                continue
-                
-            if task.status != TaskStatus.PENDING:
-                print(f"DEBUG: Task {task_id} status is {task.status}, skipping")
-                queue.task_done()
+            if not task or task.status != TaskStatus.PENDING:
+                task_queue.task_done()
                 continue
 
-            print(f">>> Starting processing task {task_id} for URL: {task.url}")
+            logger.info("开始执行后台任务: id=%s type=%s", task_id, task.type)
             task.status = TaskStatus.RUNNING
-            task.progress = 5
-            task.logs.append("Task started.")
-            task.save()
-            
+            task.update_progress(5, "Task started.")
+            await asyncio.to_thread(task.save)
+
+            coro = process_file_task(task) if task.type in ("file", "document") else process_video_task(task)
+            exec_task = asyncio.create_task(coro)
+            register_running_handle(task_id, exec_task)
             try:
-                if task.type == "file" or task.type == "document":
-                    await process_file_task(task)
-                else:
-                    await process_video_task(task)
-                
+                await exec_task
                 if task.status != TaskStatus.CANCELLED:
                     task.status = TaskStatus.COMPLETED
-                    task.progress = 100
-                    task.logs.append("Task completed successfully.")
-                    task.save()
-            except Exception as e:
-                print(f"Task {task_id} failed: {e}")
-                traceback.print_exc()
+                    task.update_progress(100, "Task completed successfully.")
+                    await asyncio.to_thread(task.save)
+            except asyncio.CancelledError:
+                if task.status == TaskStatus.CANCELLED:
+                    logger.info("后台任务已被用户取消: %s", task_id)
+                else:
+                    raise
+            except Exception as exc:
+                logger.exception("后台任务 %s 执行失败: %s", task_id, exc)
                 task.status = TaskStatus.FAILED
-                task.error = str(e)
-                task.logs.append(f"Error: {str(e)}")
-                task.save()
+                task.error = str(exc)
+                task.append_log(f"Error: {exc}")
+                await asyncio.to_thread(task.save)
             finally:
-                queue.task_done()
-                
+                clear_running_handle(task_id)
+                task_queue.task_done()
         except asyncio.CancelledError:
-            print("Worker cancelled.")
+            logger.info("后台任务 Worker 已停止")
             break
-        except Exception as e:
-            print(f"Worker error: {e}")
+        except Exception as exc:
+            logger.exception("后台任务 Worker 循环异常: %s", exc)
             await asyncio.sleep(1)
 
-async def process_file_task(task):
-    task.logs.append("Downloading file...")
-    url = task.url
-    task_cfg = _load_db_config()
-    if isinstance(task.config, dict) and task.config:
-        for k, v in task.config.items():
-            if v is None:
-                continue
-            if isinstance(v, str) and not v.strip() and k != "title_preference":
-                continue
-            task_cfg[k] = v
+
+async def process_file_task(task) -> None:
+    """后台文档任务处理管线：安全下载 -> 文本抽取 -> LLM 总结 -> 脱敏入库。"""
+    task.append_log("Downloading file...")
+    url = (task.url or "").strip()
+
+    task_cfg = await asyncio.to_thread(load_effective_config_dict, task.config, require_llm_key=True)
+    conf = build_config_model(task_cfg, require_llm_key=True)
+
     title_preference = str(task_cfg.get("title_preference") or "").strip().lower()
     if title_preference not in ("ai", "filename"):
         title_preference = "ai"
-    
-    # Create temp file
+
     parsed = urlparse(url)
-    url_path = parsed.path if parsed.scheme in ("http", "https") else url
+    is_http = parsed.scheme in ("http", "https")
+    url_path = parsed.path if is_http else url
     ext = os.path.splitext(url_path)[1].lower() if "." in url_path else ""
     if ext:
         ext = ext.split("?", 1)[0].split("#", 1)[0]
     if not ext:
         ext = ".txt"
-        
-    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+    if not is_allowed_extension(ext, ALLOWED_DOCUMENT_EXTS):
+        raise ValueError(f"不支持的文档格式: {ext}")
+
+    with tempfile.NamedTemporaryFile(prefix="leader-ftask-", suffix=ext, delete=False) as tmp:
         tmp_path = tmp.name
-    
+
     try:
-        # Download
-        if minio_enabled() and not url.startswith("http"):
-             # Assume object key
-             minio_download_to_file(url, tmp_path)
+        if not is_http:
+            if parsed.scheme:
+                raise ValueError(f"不支持的协议: {parsed.scheme}")
+            if not minio_enabled():
+                raise RuntimeError("MinIO 未启用，无法读取对象存储中的文档")
+            safe_key = normalize_video_object_key(url) if not url.startswith("files/") else url
+            await asyncio.to_thread(minio_download_to_file, safe_key, tmp_path)
+            source_kind = "minio"
+            source_ref = safe_key
         else:
-             _download_url_to_file(url, tmp_path)
-             
-        task.progress = 20
-        task.logs.append("File downloaded. Calculating MD5...")
-        
-        # MD5
-        file_md5 = _file_md5(tmp_path)
-        
-        # Extract Text
-        task.progress = 30
-        try:
-            size_bytes = os.path.getsize(tmp_path)
-        except Exception:
-            size_bytes = 0
+            await asyncio.to_thread(
+                safe_download_to_file,
+                url,
+                tmp_path,
+                max_bytes=DEFAULT_MAX_FILE_BYTES,
+                timeout=60.0,
+                allow_minio_host=True,
+            )
+            source_kind = "url"
+            source_ref = url
+
+        task.update_progress(20, "File downloaded. Calculating MD5...")
+        doc_md5 = await asyncio.to_thread(file_md5, tmp_path)
+
+        size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
         size_mb = float(size_bytes) / (1024.0 * 1024.0) if size_bytes else 0.0
-        extract_timeout_s = 30 if ext in (".txt", ".md") else 180
-        if ext == ".pdf" and size_mb >= 30:
-            extract_timeout_s = 300
-        task.logs.append(f"Extracting text... ({ext}, {size_mb:.1f}MB)")
-        task.save()
+        extract_timeout_s = 30 if ext in (".txt", ".md") else (300 if ext == ".pdf" and size_mb >= 30 else 180)
+        task.update_progress(30, f"Extracting text... ({ext}, {size_mb:.1f}MB)")
+        await asyncio.to_thread(task.save)
+
         try:
             text_content = await asyncio.wait_for(
-                asyncio.to_thread(_extract_text, tmp_path, ext),
+                asyncio.to_thread(extract_document_text, tmp_path, ext),
                 timeout=extract_timeout_s,
             )
-        except asyncio.TimeoutError:
-            raise Exception(f"Extracting text timed out after {extract_timeout_s}s: {ext}")
-        
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(f"Extracting text timed out after {extract_timeout_s}s: {ext}") from exc
+
         if not text_content.strip():
             if ext == ".pdf":
-                raise Exception("PDF 未提取到文本（可能是扫描件/加密/无文本层），请换可复制文本的 PDF 或先转为 txt/docx")
-            raise Exception("Failed to extract text or file is empty.")
-            
-        task.progress = 50
-        task.logs.append("Analyzing content with LLM...")
-        task.save()
-        
-        # LLM Analysis
-        co = task_cfg.get("capture_offset", None)
-        config = ConfigModel(
-            openai_api_key=(task_cfg.get("openai_api_key") or ""),
-            openai_base_url=(task_cfg.get("openai_base_url") or ""),
-            llm_model=(task_cfg.get("llm_model") or ""),
-            ocr_engine=(task_cfg.get("ocr_engine") or "vl"),
-            vl_model=(task_cfg.get("vl_model") or "Pro/Qwen/Qwen2-VL-7B-Instruct"),
-            vl_base_url=(task_cfg.get("vl_base_url") or "https://api.siliconflow.cn/v1"),
-            vl_api_key=(task_cfg.get("vl_api_key") or ""),
-            model_size=(task_cfg.get("model_size") or "base"),
-            device=(task_cfg.get("device") or "cpu"),
-            compute_type=(task_cfg.get("compute_type") or "int8"),
-            capture_offset=float(co) if co is not None and str(co).strip() != "" else 0.0,
-        )
-        
-        client = AsyncOpenAI(api_key=config.openai_api_key, base_url=config.openai_base_url)
+                raise RuntimeError("PDF 未提取到文本（可能是扫描件/加密/无文本层），请换可复制文本的 PDF 或先转为 txt/docx")
+            raise RuntimeError("Failed to extract text or file is empty.")
+
+        task.update_progress(50, "Analyzing content with LLM...")
+        await asyncio.to_thread(task.save)
+
         system_prompt = (
             "你是一个擅长总结文档的助手。请用 Markdown 对以下内容做结构化总结，必须使用简体中文。"
             "结构必须包含：'## 标题'、'## 摘要'、'## 关键点'、'## 结论'。"
             "'## 标题' 下面只允许一行短标题。"
             "在文章末尾另起一段输出 '## 标签'，给出 3-5 个关键词，用逗号分隔。"
         )
-        
-        max_chars = 100000 
+        max_chars = 100000
         truncated_text = text_content[:max_chars]
         if len(text_content) > max_chars:
             truncated_text += "\n...(content truncated)..."
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Here is the document content:\n\n{truncated_text}"}
-        ]
+        async with AsyncOpenAI(api_key=conf.openai_api_key, base_url=conf.openai_base_url) as client:
+            response = await client.chat.completions.create(
+                model=conf.llm_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"Here is the document content:\n\n{truncated_text}"},
+                ],
+                stream=False,
+            )
+            full_report = response.choices[0].message.content or ""
 
-        response = await client.chat.completions.create(
-            model=config.llm_model,
-            messages=messages,
-            stream=False # Simplify for background task
-        )
-        
-        full_report = response.choices[0].message.content
-        
-        task.progress = 90
-        task.logs.append("Saving results...")
-        
-        # Save artifacts
-        filename = unquote(os.path.basename(url_path.replace("\\", "/"))).strip()
-        if not filename:
-            filename = f"document{ext}"
-        def _sanitize_title(s: str) -> str:
-            t = (s or "").strip()
-            t = re.sub(r"\s+", " ", t)
-            t = t.strip(" \t\r\n-—:：#")
-            return t[:80]
+        task.update_progress(90, "Saving results...")
 
+        filename = unquote(os.path.basename(url_path.replace("\\", "/"))).strip() or f"document{ext}"
         display_name = filename
         if title_preference == "ai":
-            m = re.search(r"##\s*标题\s*(.*?)(?=\n##|\Z)", full_report or "", re.DOTALL | re.IGNORECASE)
-            ai_title = _sanitize_title(m.group(1)) if m else ""
+            match = re.search(r"##\s*标题\s*(.*?)(?=\n##|\Z)", full_report, re.DOTALL | re.IGNORECASE)
+            ai_title = sanitize_display_title(match.group(1))[:80] if match else ""
             if ai_title:
                 display_name = ai_title
 
-        def _extract_tags(text: str) -> list[str]:
-            if not text:
-                return []
-            m = re.search(
-                r"^##\s*(?:Tags|标签|关键标签|关键词)\s*\n+(.*?)(?=^\s*##\s+|\Z)",
-                text,
-                re.IGNORECASE | re.DOTALL | re.MULTILINE,
-            )
-            content = ""
-            if m:
-                content = (m.group(1) or "").strip()
-            else:
-                lines = (text or "").strip().split("\n")
-                tail = "\n".join(lines[-20:])
-                m2 = re.search(r"(?:Tags|标签|关键词)\s*(?::|：)\s*(.*)", tail, re.IGNORECASE)
-                if m2:
-                    content = (m2.group(1) or "").strip()
-            if not content:
-                return []
-            content = re.sub(r"^\s*[-*•]\s*", "", content, flags=re.MULTILINE)
-            parts = re.split(r"[,，;；、\n]+", content)
-            tags = []
-            for p in parts:
-                t = str(p or "").strip()
-                t = t.lstrip("#").strip()
-                if not t:
-                    continue
-                if t.startswith("##"):
-                    continue
-                tags.append(t)
-            uniq = []
-            seen = set()
-            for t in tags:
-                if t in seen:
-                    continue
-                seen.add(t)
-                uniq.append(t)
-            return uniq[:5]
-
-        tags = _extract_tags(full_report)
-
+        tags = extract_tags_from_markdown(full_report, max_tags=5)
         meta = {
-            "config": config.model_dump(),
+            "config": sanitize_config(conf.model_dump()),
             "original_filename": filename,
-            "job_id": task.id
+            "job_id": task.id,
         }
-        
-        # Detect MIME type
-        import mimetypes
+
         mime_type, _ = mimetypes.guess_type(url_path)
         if ext == ".md":
             mime_type = "text/markdown"
         if not mime_type:
             mime_type = "application/octet-stream"
 
-        await asyncio.to_thread(save_artifact_by_md5,
-            video_md5=file_md5,
+        await asyncio.to_thread(
+            save_artifact_by_md5,
+            video_md5=doc_md5,
             media_type="document",
             asset_type="document",
-            mime_type=mime_type, 
+            mime_type=mime_type,
             display_name=display_name,
-            source_kind="minio" if minio_enabled() and not url.startswith("http") else "url",
-            source_ref=url,
+            source_kind=source_kind,
+            source_ref=source_ref,
             meta=meta,
             artifact_type="ai_analysis",
             artifact_version=1,
@@ -407,353 +331,275 @@ async def process_file_task(task):
                 "summary": full_report[:200] + "...",
                 "tags": tags,
                 "raw_transcript": text_content,
-                "media_type": "document"
-            }
+                "media_type": "document",
+            },
+            artifact_meta=meta,
         )
-        
-        # Save Report
-        await asyncio.to_thread(save_artifact_by_md5,
-            video_md5=file_md5,
+        await asyncio.to_thread(
+            save_artifact_by_md5,
+            video_md5=doc_md5,
             media_type="document",
             asset_type="document",
-            source_kind="minio" if minio_enabled() and not url.startswith("http") else "url",
-            source_ref=url,
+            source_kind=source_kind,
+            source_ref=source_ref,
             meta=meta,
             artifact_type="report_markdown",
             artifact_version=1,
-            content_text=full_report
+            content_text=full_report,
+            artifact_meta=meta,
         )
-
-        await asyncio.to_thread(save_artifact_by_md5,
-            video_md5=file_md5,
+        await asyncio.to_thread(
+            save_artifact_by_md5,
+            video_md5=doc_md5,
             media_type="document",
             asset_type="document",
-            source_kind="minio" if minio_enabled() and not url.startswith("http") else "url",
-            source_ref=url,
+            source_kind=source_kind,
+            source_ref=source_ref,
             meta=meta,
             artifact_type="raw_transcript",
             artifact_version=1,
-            content_text=text_content
+            content_text=text_content,
+            artifact_meta=meta,
         )
-        
-        task.result = {
-            "md5": file_md5,
-        }
-
+        task.result = {"md5": doc_md5}
     finally:
         if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
-async def process_video_task(task):
-    # This is a simplified version of analyze_video_by_path adapted for background execution
-    video_ref = task.url
-    
-    # Create default config
-    task_cfg = _load_db_config()
-    if isinstance(task.config, dict) and task.config:
-        for k, v in task.config.items():
-            if v is None:
-                continue
-            if isinstance(v, str) and not v.strip() and k != "title_preference":
-                continue
-            task_cfg[k] = v
-    task_cfg_log = None
-    try:
-        task_cfg_log = _sanitize_config(task_cfg)
-    except Exception:
-        task_cfg_log = {}
-    print(f">>> [DEBUG] Worker received task config: {task_cfg_log}")
-    
-    def get_cfg(key, default):
-        val = task_cfg.get(key)
-        if val is not None and str(val).strip():
-            print(f">>> [DEBUG] Using task_cfg for {key}")
-            return val
-        print(f">>> [DEBUG] Using default for {key}: {default}")
-        return default
 
-    co = task_cfg.get("capture_offset", None)
+async def process_video_task(task) -> None:
+    """后台音视频任务处理管线：支持 MinIO 对象键与安全外链，并完整持久化全部产物。"""
+    video_ref = (task.url or "").strip()
+    task_cfg = await asyncio.to_thread(load_effective_config_dict, task.config, require_llm_key=True)
+    conf = build_config_model(task_cfg, require_llm_key=True)
+
     title_preference = str(task_cfg.get("title_preference") or "").strip().lower()
-    source_title = str(task_cfg.get("source_title") or "").strip()
     if title_preference not in ("ai", "filename"):
         title_preference = "ai"
-    
-    config = ConfigModel(
-        openai_api_key=get_cfg("openai_api_key", ""),
-        openai_base_url=get_cfg("openai_base_url", "https://api.openai.com/v1"),
-        llm_model=get_cfg("llm_model", "gpt-3.5-turbo"),
-        ocr_engine=get_cfg("ocr_engine", "vl"),
-        vl_model=get_cfg("vl_model", "Pro/Qwen/Qwen2-VL-7B-Instruct"),
-        vl_base_url=get_cfg("vl_base_url", "https://api.siliconflow.cn/v1"),
-        vl_api_key=get_cfg("vl_api_key", ""),
-        model_size=get_cfg("model_size", "base"),
-        device=get_cfg("device", "cpu"),
-        compute_type=get_cfg("compute_type", "int8"),
-        capture_offset=float(co) if co is not None and str(co).strip() != "" else 0.5,
-    )
-    
-    config_dict = config.model_dump()
-    if title_preference:
-        config_dict["title_preference"] = title_preference
+    source_title = str(task_cfg.get("source_title") or "").strip()
+
+    config_dict = conf.model_dump()
+    config_dict["title_preference"] = title_preference
     if source_title:
         config_dict["source_title"] = source_title
-    print(f">>> [DEBUG] Final ConfigModel: {config_dict}")
-    
-    task.logs.append("Initializing analysis...")
-    
-    # DEBUG: Print API Key source (masked)
-    api_key = config.openai_api_key
-    masked_key = f"{api_key[:8]}...{api_key[-4:]}" if api_key and len(api_key) > 12 else "EMPTY/INVALID"
-    print(f"DEBUG: Using API Key: {masked_key}")
-    print(f"DEBUG: Base URL: {config.openai_base_url}")
-    print(f"DEBUG: Model: {config.llm_model}")
-    task.logs.append(f"Config: Model={config.llm_model}, Key={masked_key}")
+
+    masked_key = mask_secret_preview(conf.openai_api_key)
+    logger.info("后台视频任务配置: task=%s config=%s", task.id, sanitize_config(config_dict))
+    task.append_log(f"Config: Model={conf.llm_model}, Key={masked_key}")
 
     parsed = urlparse(video_ref)
-    job_id = ""
-    video_source = ""
-    video_md5 = ""
-    
-    # Setup job context
-    if parsed.scheme in ("http", "https"):
+    is_http = parsed.scheme in ("http", "https")
+    if not is_http and parsed.scheme:
+        raise ValueError(f"不支持的视频 URL 协议: {parsed.scheme}")
+
+    use_minio = minio_enabled()
+    minio_source_key = ""
+    if is_http:
         job_id = str(uuid.uuid4())
     else:
-        # MinIO path support (if needed)
-        job_id = str(uuid.uuid4())
+        if not use_minio:
+            raise RuntimeError("MinIO 未启用，无法读取对象存储中的视频")
+        minio_source_key = normalize_video_object_key(video_ref)
+        job_id = extract_job_id_from_object_key(minio_source_key) or str(uuid.uuid4())
 
-    # Use persistent directory instead of temporary one to ensure artifacts (video, images) survive
-    # fast_output is mounted as /static in app.py (REMOVED by user request)
-    # If MinIO is enabled, we can use a temporary directory because artifacts will be uploaded to MinIO.
-    use_minio = minio_enabled()
-    
-    # Always use temporary directory for processing
-    # If MinIO is not enabled, artifacts will be lost after processing (as fast_output is removed)
-    temp_dir_obj = tempfile.TemporaryDirectory(prefix="leader-task-")
-    base_output_dir = temp_dir_obj.name
-    # We don't need "tasks" subdir really, but to keep structure similar:
-    output_dir = os.path.join(base_output_dir, job_id)
-    os.makedirs(output_dir, exist_ok=True)
-    
-    try:
-        # Download
-        print(f">>> Task {task.id}: Starting download for {video_ref}")
-        task.logs.append("Downloading video...")
-        local_source_target = os.path.join(output_dir, "source.mp4")
-        
-        def download_progress(p):
-            # p is 0-100 float
-            # Map 0-100 download to task progress 5-15
-            try:
-                task.progress = 5 + int(float(p) * 0.1)
-            except:
-                pass
-        
-        try:
-            local_source = await asyncio.to_thread(_download_video_smart, video_ref, local_source_target, download_progress)
-            print(f">>> Task {task.id}: Download finished: {local_source}")
-        except Exception as e:
-            print(f"!!! Task {task.id} download failed: {e}")
-            raise RuntimeError(f"Failed to download video: {e}")
-            
-        task.progress = 15
-        task.save()
-        
-        # MD5
-        print(f">>> Task {task.id}: Calculating MD5...")
-        task.logs.append("Calculating MD5...")
+    with tempfile.TemporaryDirectory(prefix="leader-task-") as base_dir:
+        output_dir = os.path.join(base_dir, job_id)
+        os.makedirs(output_dir, exist_ok=True)
+
+        # 1. 下载音视频源：若原本已在 MinIO uploads/ 下，下载到 output_dir 之外避免二次上传
+        task.append_log("Downloading media...")
+        if minio_source_key:
+            src_ext = os.path.splitext(minio_source_key)[1].lower() or ".mp4"
+            local_source = os.path.join(base_dir, f"source{src_ext}")
+            await asyncio.to_thread(minio_download_to_file, minio_source_key, local_source)
+        else:
+            local_source_target = os.path.join(output_dir, "source.mp4")
+
+            def _download_progress(pct):
+                try:
+                    task.update_progress(5 + int(float(pct) * 0.1))
+                except Exception:
+                    pass
+
+            local_source = await asyncio.to_thread(
+                _download_video_smart,
+                video_ref,
+                local_source_target,
+                _download_progress,
+            )
+
         if not os.path.exists(local_source):
-             raise RuntimeError(f"Video file not found at {local_source}")
-             
-        video_md5 = await asyncio.to_thread(_file_md5, local_source)
-        print(f">>> Task {task.id}: MD5 = {video_md5}")
-        video_source = local_source
-        task.progress = 20
-        task.save()
-        
-        # Analyze
-        print(f">>> Task {task.id}: Starting analyzer...")
-        task.logs.append("Starting analysis model...")
-        
-        def progress_cb(msg):
-            print(f">>> Task {task.id} Progress: {msg}")
-            task.logs.append(msg)
-            # Rough mapping of messages to progress
+            raise RuntimeError("媒体文件下载后未找到本地文件")
+
+        task.update_progress(15, "Calculating MD5...")
+        await asyncio.to_thread(task.save)
+        video_md5 = await asyncio.to_thread(file_md5, local_source)
+
+        task.update_progress(20, "Starting analysis model...")
+        await asyncio.to_thread(task.save)
+
+        def _progress_cb(msg: str) -> None:
+            pct = task.progress
             if "Transcribing" in msg or "转录" in msg:
-                task.progress = 30
+                pct = max(pct, 30)
             elif "LLM" in msg:
-                task.progress = 60
+                pct = max(pct, 60)
             elif "Summary" in msg or "摘要" in msg:
-                task.progress = 80
+                pct = max(pct, 80)
             elif "Report" in msg or "报告" in msg:
-                task.progress = 90
-            # Don't save on every callback to avoid DB spam
-        
-        analyzer = FastVideoAnalyzer(video_source, output_dir, config=config_dict, progress_callback=progress_cb)
-        
+                pct = max(pct, 90)
+            task.update_progress(pct, msg)
+
+        analyzer = FastVideoAnalyzer(local_source, output_dir, config=config_dict, progress_callback=_progress_cb)
         ai_analysis = await asyncio.to_thread(analyzer.run)
-        
         if not ai_analysis:
             raise RuntimeError("Analysis returned no results")
-            
-        task.logs.append("Uploading results...")
-        
-        # Upload to MinIO (Optional)
+
+        task.update_progress(92, "Uploading results...")
         if use_minio:
-            minio_upload_tree(output_dir, minio_object_key("outputs", job_id))
-        
-        # Read report
+            await asyncio.to_thread(minio_upload_tree, output_dir, minio_object_key("outputs", job_id))
+
         report_path = os.path.join(output_dir, "final_report.md")
         report_content = ""
         if os.path.exists(report_path):
             with open(report_path, "r", encoding="utf-8") as f:
                 report_content = f.read()
 
-        # Fix image links
-        # If MinIO enabled, use MinIO URLs (relative/object_key). Otherwise use local static URLs.
-        
         for seg in ai_analysis.get("segments", []):
-            if "image_path" in seg:
-                # image_path from analyzer is relative to output_dir, e.g., "images/keyframe_00_12s.jpg"
-                # We need to ensure it is correct.
-                
-                # Normalize path separators
+            if isinstance(seg, dict) and seg.get("image_path"):
                 rel_path = seg["image_path"].replace("\\", "/")
-                
                 if use_minio:
-                    image_object_key = minio_object_key("outputs", job_id, rel_path)
-                    seg["image_object_key"] = image_object_key
-                    # Do NOT bake in presigned URL to report or analysis to avoid expiration
-                    # Leave image_url as relative path or empty, analyze.py will generate it
-                    seg["image_url"] = rel_path 
-                    # Do NOT replace in report_content if using MinIO, analyze.py will handle relative paths
+                    seg["image_object_key"] = minio_object_key("outputs", job_id, rel_path)
+                    seg["image_url"] = rel_path
                 else:
-                    # No local storage (fast_output removed)
                     seg["image_url"] = ""
-        
-        # Save to MySQL
-        task.logs.append("Saving to database...")
-        url_path = (parsed.path or "").replace("\\", "/")
-        url_basename = os.path.basename(url_path.rstrip("/"))
-        original_filename = unquote(url_basename or "video.mp4")
-        def _sanitize_title(s: str) -> str:
-            t = (s or "").strip()
-            t = re.sub(r"\s+", " ", t)
-            t = t.strip(" \t\r\n-—:：#")
-            return t[:80]
 
-        def _looks_like_bv(s: str) -> bool:
-            t = _sanitize_title(s)
-            if not t:
-                return False
-            return re.match(r"^BV[0-9A-Za-z]{6,}$", t) is not None
+        # 2. 解析真实文件名、媒体类型与 MIME（避免非 mp4 视频写死 source.mp4）
+        actual_filename = os.path.basename(local_source)
+        actual_ext = os.path.splitext(actual_filename)[1].lower()
+        detected_media_type = str(ai_analysis.get("media_type") or "").strip() or (
+            "audio" if actual_ext in _AUDIO_EXTS else "video"
+        )
+        detected_mime, _ = mimetypes.guess_type(actual_filename)
+        if not detected_mime:
+            detected_mime = "audio/mpeg" if detected_media_type == "audio" else "video/mp4"
+
+        url_path = (parsed.path if is_http else video_ref).replace("\\", "/")
+        original_filename = unquote(os.path.basename(url_path.rstrip("/")) or actual_filename)
 
         display_name = original_filename
-        ai_title = ""
-        try:
-            ai_title = _sanitize_title(str(ai_analysis.get("title") or ""))
-        except Exception:
-            ai_title = ""
+        ai_title = sanitize_display_title(str(ai_analysis.get("title") or ""))[:80]
         if not ai_title:
-            m = re.search(r"##\s*标题\s*(.*?)(?=\n##|\Z)", report_content or "", re.DOTALL | re.IGNORECASE)
-            ai_title = _sanitize_title(m.group(1)) if m else ""
-        source_title_sanitized = _sanitize_title(source_title) if source_title else ""
+            match = re.search(r"##\s*标题\s*(.*?)(?=\n##|\Z)", report_content, re.DOTALL | re.IGNORECASE)
+            ai_title = sanitize_display_title(match.group(1))[:80] if match else ""
+
+        source_title_sanitized = sanitize_display_title(source_title)[:80] if source_title else ""
         if (
             title_preference == "ai"
             and source_title_sanitized
-            and not _looks_like_bv(source_title_sanitized)
-            and (not ai_title or _looks_like_bv(ai_title) or ai_title.lower().startswith("http"))
+            and not looks_like_bv_id(source_title_sanitized)
+            and (not ai_title or looks_like_bv_id(ai_title) or ai_title.lower().startswith("http"))
         ):
             ai_title = source_title_sanitized
         if title_preference == "ai" and ai_title:
             display_name = ai_title
-        try:
-            ai_analysis["title"] = display_name
-            if ai_title:
-                ai_analysis["ai_title"] = ai_title
-        except Exception:
-            pass
+
+        ai_analysis["title"] = display_name
+        if ai_title:
+            ai_analysis["ai_title"] = ai_title
 
         meta = {
-            "config": config_dict,
+            "config": sanitize_config(config_dict),
             "original_filename": original_filename,
             "ai_title": ai_title,
-            "job_id": job_id
+            "job_id": job_id,
         }
-        
-        # Determine video source ref for database
+
         if use_minio:
             saved_source_kind = "minio"
-            saved_source_ref = minio_object_key("outputs", job_id, "source.mp4")
+            saved_source_ref = minio_source_key or minio_object_key("outputs", job_id, actual_filename)
         else:
-            # Without fast_output/static, we don't have a valid local URL
             saved_source_kind = "none"
             saved_source_ref = ""
-        
-        # If original was URL, maybe keep it? But we want to play the downloaded file.
-        # The frontend Video.vue or AiVideoSummary.vue expects to play something.
-        
-        await asyncio.to_thread(save_artifact_by_md5,
+
+        task.append_log("Saving to database...")
+        await asyncio.to_thread(
+            save_artifact_by_md5,
             video_md5=video_md5,
-            media_type="video",
-            asset_type="video",
-            mime_type="video/mp4",
+            media_type=detected_media_type,
+            asset_type=detected_media_type,
+            mime_type=detected_mime,
             display_name=display_name,
             source_kind=saved_source_kind,
             source_ref=saved_source_ref,
             meta=meta,
             artifact_type="ai_analysis",
-            content_json=ai_analysis
+            content_json=ai_analysis,
+            artifact_meta=meta,
         )
-        
-        # Save report
-        await asyncio.to_thread(save_artifact_by_md5,
+        await asyncio.to_thread(
+            save_artifact_by_md5,
             video_md5=video_md5,
-            # Do not overwrite asset-level properties with report details
-            # media_type="text",
-            # asset_type="report_markdown",
-            # mime_type="text/markdown", 
-            # display_name="Final Report",
-            # source_kind="generated",
-            # source_ref=f"tasks/{job_id}/final_report.md",
-            meta=meta, # Keep/Update asset meta with job_id
+            meta=meta,
             artifact_type="report_markdown",
             content_text=report_content,
-            artifact_meta=meta # Also store meta in artifact
+            artifact_meta=meta,
         )
 
-        # Extract and save captured frames
-        captured_frames = []
-        for seg in ai_analysis.get("segments", []):
-            if "image_path" in seg:
-                captured_frames.append({
-                    "url": seg.get("image_url", ""),
-                    "timestamp": seg.get("timestamp", 0),
-                    "object_key": seg.get("image_object_key", "")
-                })
-        
-        if captured_frames:
-            await asyncio.to_thread(save_artifact_by_md5,
+        # 补全字幕原始文本与结构化字幕行持久化，与同步分析接口保持一致
+        raw_transcript = ai_analysis.get("raw_transcript")
+        if raw_transcript:
+            await asyncio.to_thread(
+                save_artifact_by_md5,
                 video_md5=video_md5,
-                media_type="video",
-                asset_type="video",
+                media_type=detected_media_type,
+                asset_type=detected_media_type,
+                source_kind=saved_source_kind,
+                source_ref=saved_source_ref,
+                meta=meta,
+                artifact_type="raw_transcript",
+                content_text=str(raw_transcript),
+                artifact_meta=meta,
+            )
+            subtitle_lines = _parse_subtitle_lines(str(raw_transcript))
+            if subtitle_lines:
+                await asyncio.to_thread(
+                    save_artifact_by_md5,
+                    video_md5=video_md5,
+                    media_type=detected_media_type,
+                    asset_type=detected_media_type,
+                    source_kind=saved_source_kind,
+                    source_ref=saved_source_ref,
+                    meta=meta,
+                    artifact_type="subtitle_lines",
+                    content_json={"lines": subtitle_lines},
+                    artifact_meta=meta,
+                )
+
+        captured_frames = [
+            {
+                "url": seg.get("image_url", ""),
+                "timestamp": seg.get("timestamp", 0),
+                "object_key": seg.get("image_object_key", ""),
+            }
+            for seg in ai_analysis.get("segments", [])
+            if isinstance(seg, dict) and seg.get("image_path")
+        ]
+        if captured_frames:
+            await asyncio.to_thread(
+                save_artifact_by_md5,
+                video_md5=video_md5,
+                media_type=detected_media_type,
+                asset_type=detected_media_type,
                 source_kind=saved_source_kind,
                 source_ref=saved_source_ref,
                 meta=meta,
                 artifact_type="captured_frames",
-                content_json=captured_frames
+                content_json=captured_frames,
+                artifact_meta=meta,
             )
-        
-        task.result = {
-            "md5": video_md5,
-            "job_id": job_id
-        }
-    except Exception as e:
-        task.logs.append(f"Processing error: {str(e)}")
-        raise e
-    finally:
-        # Cleanup if using temp dir
-        if temp_dir_obj:
-            try:
-                temp_dir_obj.cleanup()
-            except:
-                pass
+
+        task.result = {"md5": video_md5, "job_id": job_id}

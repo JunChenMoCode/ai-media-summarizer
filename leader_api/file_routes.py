@@ -1,62 +1,144 @@
-import os
-import json
-import re
-import tempfile
+"""
+文档上传、外链导入与 AI 流式分析路由模块。
+
+改进要点：
+1. 分块流式落盘上传文件并强制校验最大字节上限（防止大文件一次性 read() 引发 OOM）；
+2. 校验允许文档扩展名白名单（.pdf/.docx/.pptx/.txt/.md），彻底封堵向 /static/files/ 写入 .html/.svg 触发同源 XSS；
+3. 所有外链下载统一走 async_safe_download_bytes（阻断 SSRF、file://、重定向绕过与超大响应）；
+4. 统一复用 config_service、media_utils（解析失败抛异常而非把报错字符串送给 LLM）；
+5. 显式关闭 AsyncOpenAI 客户端，并将磁盘复制/MinIO/MySQL 同步操作全部放进线程池。
+"""
+
+from __future__ import annotations
+
 import asyncio
-import hashlib
+import json
+import logging
 import mimetypes
-from datetime import datetime
-from fastapi import APIRouter, UploadFile, File, Form
-from fastapi.responses import StreamingResponse
-from pypdf import PdfReader
-from docx import Document
-from pptx import Presentation
-from openai import AsyncOpenAI
+import os
+import re
 import shutil
-from .minio_store import (
-    minio_enabled,
-    minio_upload_file,
-    minio_object_key,
-    minio_presigned_url
+import tempfile
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+
+from .config_service import build_config_model, load_effective_config_dict, sanitize_config
+from .media_utils import (
+    extract_document_text,
+    extract_tags_from_markdown,
+    file_md5,
+    sanitize_display_title,
 )
-from .mysql_store import save_artifact_by_md5, _sanitize_config, load_app_config
-from .models import ConfigModel
+from .minio_store import minio_enabled, minio_object_key, minio_upload_file
+from .mysql_store import save_artifact_by_md5
+from .security import (
+    ALLOWED_DOCUMENT_EXTS,
+    DEFAULT_MAX_FILE_BYTES,
+    LEGACY_BINARY_OFFICE_EXTS,
+    async_safe_download_bytes,
+    is_allowed_extension,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
-def _file_md5(path: str) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
-def _extract_text(file_path: str, ext: str) -> str:
-    text = ""
-    try:
-        if ext == '.pdf':
-            reader = PdfReader(file_path)
-            for page in reader.pages:
-                extracted = page.extract_text()
-                if extracted:
-                    text += extracted + "\n"
-        elif ext in ['.docx', '.doc']:
-            doc = Document(file_path)
-            for para in doc.paragraphs:
-                text += para.text + "\n"
-        elif ext in ['.pptx', '.ppt']:
-            prs = Presentation(file_path)
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text"):
-                        text += shape.text + "\n"
-        elif ext in ['.txt', '.md']:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                text = f.read()
-    except Exception as e:
-        print(f"Error extracting text: {e}")
-        return f"Error extracting text: {str(e)}"
-    return text
+def _infer_ext_from_url(url: str, content_type: str) -> str:
+    """从 URL 路径或 Content-Type 推断文档扩展名。"""
+    path = urlparse(url).path
+    guessed_ext = os.path.splitext(path)[1].lower()
+    if guessed_ext:
+        return guessed_ext
+
+    ct = (content_type or "").lower()
+    if "pdf" in ct:
+        return ".pdf"
+    if "word" in ct:
+        return ".docx"
+    if "presentation" in ct or "powerpoint" in ct:
+        return ".pptx"
+    if "markdown" in ct:
+        return ".md"
+    if "text" in ct:
+        return ".txt"
+    return ".txt"
+
+
+def _infer_filename_from_url(url: str, fallback_ext: str) -> str:
+    """从 URL 路径推断安全文档文件名。"""
+    base = os.path.basename(urlparse(url).path or "").strip()
+    if base:
+        if fallback_ext and base.lower().endswith(fallback_ext):
+            return base
+        if "." not in base and fallback_ext:
+            return f"{base}{fallback_ext}"
+        return base
+    return f"imported{fallback_ext or ''}"
+
+
+def _validate_document_extension(ext: str) -> str:
+    """校验文档扩展名是否在受支持白名单内，拒绝非法及高危脚本类型。"""
+    normalized = (ext or "").strip().lower()
+    if normalized in LEGACY_BINARY_OFFICE_EXTS:
+        raise ValueError(f"暂不支持旧版二进制格式 {normalized}，请先另存为 .docx 或 .pptx")
+    if not is_allowed_extension(normalized, ALLOWED_DOCUMENT_EXTS):
+        allowed = ", ".join(sorted(ALLOWED_DOCUMENT_EXTS))
+        raise ValueError(f"不支持的文件类型: {normalized or 'unknown'}，仅支持 {allowed}")
+    return normalized
+
+
+async def _stream_upload_to_tempfile(upload_file: UploadFile, ext: str, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str:
+    """分块读取上传文件并写入临时文件，严格限制大小避免 OOM。"""
+    total = 0
+    with tempfile.NamedTemporaryFile(prefix="leader-doc-", suffix=ext, delete=False) as tmp:
+        tmp_path = tmp.name
+        try:
+            while True:
+                chunk = await upload_file.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"上传文件超过大小上限 ({max_bytes // (1024 * 1024)} MB)")
+                tmp.write(chunk)
+        except Exception:
+            tmp.close()
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+    return tmp_path
+
+
+def _store_document_file(tmp_path: str, doc_md5: str, filename: str, ext: str) -> tuple[str, str]:
+    """将已校验文档持久化到 MinIO 或本地受控存储目录，返回 (source_kind, source_ref)。"""
+    if minio_enabled():
+        object_key = minio_object_key("files", doc_md5, filename)
+        minio_upload_file(tmp_path, object_key)
+        return "minio", object_key
+
+    storage_dir = os.path.join(os.getcwd(), "storage", "files")
+    os.makedirs(storage_dir, exist_ok=True)
+    local_rel_path = f"files/{doc_md5}{ext}"
+    local_abs_path = os.path.join(os.getcwd(), "storage", local_rel_path)
+    shutil.copy2(tmp_path, local_abs_path)
+    return "local", local_rel_path
+
+
+def _detect_document_mime(filename: str, ext: str, preferred_ct: str = "") -> str:
+    """推断准确的文档 MIME 类型。"""
+    mime_type = (preferred_ct or "").strip()
+    guessed, _ = mimetypes.guess_type(filename)
+    if not mime_type or mime_type.lower() == "application/octet-stream":
+        mime_type = (guessed or "").strip() or "application/octet-stream"
+    if ext == ".md":
+        return "text/markdown"
+    if ext == ".txt" and not guessed:
+        return "text/plain"
+    return mime_type
+
 
 @router.post("/analyze_file")
 async def analyze_file(
@@ -64,396 +146,222 @@ async def analyze_file(
     config: str = Form(...),
     file_url: str | None = Form(None),
 ):
-    """
-    Upload a file (PDF, DOCX, PPTX, TXT, MD) and analyze it using LLM.
-    Returns a stream of progress updates and finally the result.
-    """
+    """上传或从安全外链拉取文档，并以流式 NDJSON 返回分析进度与结果。"""
+
     async def event_generator():
         tmp_path = None
         try:
-            # Parse config
-            config_data = load_app_config()
-            if not config_data:
-                raise RuntimeError("数据库配置为空，请先在前端设置并保存")
             try:
                 req_cfg = json.loads(config) if config else {}
             except Exception:
                 req_cfg = {}
-            if isinstance(req_cfg, dict):
-                for k, v in req_cfg.items():
-                    if v is None:
-                        continue
-                    if isinstance(v, str) and not v.strip():
-                        continue
-                    config_data[k] = v
+            if not isinstance(req_cfg, dict):
+                req_cfg = {}
 
-            conf = ConfigModel(
-                openai_api_key=config_data.get("openai_api_key", ""),
-                openai_base_url=config_data.get("openai_base_url", ""),
-                llm_model=config_data.get("llm_model", ""),
-                ocr_engine=str(config_data.get("ocr_engine", "vl")),
-                vl_model=str(config_data.get("vl_model", "Pro/Qwen/Qwen2-VL-7B-Instruct")),
-                vl_base_url=str(config_data.get("vl_base_url", "https://api.siliconflow.cn/v1")),
-                vl_api_key=str(config_data.get("vl_api_key", "")),
-                model_size=str(config_data.get("model_size", "base")),
-                device=str(config_data.get("device", "cpu")),
-                compute_type=str(config_data.get("compute_type", "int8")),
-                capture_offset=float(config_data.get("capture_offset", 0.0)),
-            )
+            config_data = await asyncio.to_thread(load_effective_config_dict, req_cfg, require_llm_key=True)
+            conf = build_config_model(config_data, require_llm_key=True)
 
             if not file and not (file_url or "").strip():
                 yield json.dumps({"status": "error", "message": "请上传文件或提供 file_url"}) + "\n"
                 return
 
-            filename = ""
-            ext = ""
             remote_content_type = ""
-
-            def _infer_ext_from(url: str, content_type: str) -> str:
-                from urllib.parse import urlparse
-
-                path = urlparse(url).path
-                guessed_ext = os.path.splitext(path)[1].lower()
-                if guessed_ext:
-                    return guessed_ext
-
-                ct = (content_type or "").lower()
-                if "pdf" in ct:
-                    return ".pdf"
-                if "word" in ct:
-                    return ".docx"
-                if "presentation" in ct or "powerpoint" in ct:
-                    return ".pptx"
-                if "markdown" in ct:
-                    return ".md"
-                if "text" in ct:
-                    return ".txt"
-                return ".txt"
-
-            def _infer_filename_from(url: str, fallback_ext: str) -> str:
-                from urllib.parse import urlparse
-
-                base = os.path.basename(urlparse(url).path or "").strip()
-                if base:
-                    if base.lower().endswith(fallback_ext):
-                        return base
-                    if "." not in base and fallback_ext:
-                        return f"{base}{fallback_ext}"
-                    return base
-                return f"imported{fallback_ext or ''}"
-
             if file:
-                filename = file.filename
-                ext = os.path.splitext(filename)[1].lower()
+                filename = os.path.basename((file.filename or "").replace("\\", "/")).strip() or "document.txt"
+                ext = _validate_document_extension(os.path.splitext(filename)[1].lower())
                 yield json.dumps({"status": "progress", "message": f"Processing file: {filename}..."}) + "\n"
+                tmp_path = await _stream_upload_to_tempfile(file, ext)
             else:
                 url = (file_url or "").strip()
                 yield json.dumps({"status": "progress", "message": "正在从 URL 下载文件..."}) + "\n"
-                import aiohttp
-
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url) as resp:
-                        if resp.status != 200:
-                            yield json.dumps({"status": "error", "message": f"下载失败: {resp.status}"}) + "\n"
-                            return
-                        remote_content_type = (resp.headers.get("Content-Type", "") or "").split(";", 1)[0].strip()
-                        content_bytes = await resp.read()
-                        ext = _infer_ext_from(url, remote_content_type)
-                        if ext in (".txt", "") and content_bytes.lstrip().startswith(b"%PDF"):
-                            ext = ".pdf"
-                        filename = _infer_filename_from(url, ext)
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                            tmp.write(content_bytes)
-                            tmp_path = tmp.name
-
-            # Save file temporarily to calculate MD5
-            if file:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                    content = await file.read()
-                    tmp.write(content)
+                content_bytes, remote_content_type, final_url = await async_safe_download_bytes(
+                    url,
+                    max_bytes=DEFAULT_MAX_FILE_BYTES,
+                    timeout_sec=45.0,
+                    allow_minio_host=True,
+                )
+                ext = _infer_ext_from_url(final_url, remote_content_type)
+                if ext in (".txt", "") and content_bytes.lstrip().startswith(b"%PDF"):
+                    ext = ".pdf"
+                ext = _validate_document_extension(ext)
+                filename = _infer_filename_from_url(final_url, ext)
+                with tempfile.NamedTemporaryFile(prefix="leader-doc-", suffix=ext, delete=False) as tmp:
+                    tmp.write(content_bytes)
                     tmp_path = tmp.name
-            
-            # Calculate MD5
-            file_md5 = await asyncio.to_thread(_file_md5, tmp_path)
 
-            source_ref_path = ""
-            if minio_enabled():
-                # Upload to MinIO
-                object_key = minio_object_key("files", file_md5, filename)
-                await asyncio.to_thread(minio_upload_file, tmp_path, object_key)
-                source_ref_path = object_key
-            else:
-                # Save locally for persistent access (e.g. PDF preview)
-                storage_dir = os.path.join(os.getcwd(), "storage", "files")
-                os.makedirs(storage_dir, exist_ok=True)
-                # Use md5 + ext as filename to avoid duplicates and encoding issues
-                local_rel_path = f"files/{file_md5}{ext}"
-                local_abs_path = os.path.join(os.getcwd(), "storage", local_rel_path)
-                
-                # Copy from temp file to storage
-                shutil.copy2(tmp_path, local_abs_path)
-                source_ref_path = local_rel_path
-            
-            # Use tmp_path for text extraction (we have it locally anyway)
-            # Clean up temp file later
-
+            doc_md5 = await asyncio.to_thread(file_md5, tmp_path)
+            source_kind, source_ref_path = await asyncio.to_thread(
+                _store_document_file, tmp_path, doc_md5, filename, ext
+            )
 
             yield json.dumps({"status": "progress", "message": "Extracting text content..."}) + "\n"
-            
-            # Extract text
-            # If we uploaded to MinIO, we still have tmp_path. If we saved to fast_output, we have saved_path.
-            # But we might have skipped saving to fast_output.
-            # So let's rely on tmp_path for extraction which is always available here.
-            text_content = await asyncio.to_thread(_extract_text, tmp_path, ext)
-            
+            text_content = await asyncio.to_thread(extract_document_text, tmp_path, ext)
             if not text_content.strip():
-                 yield json.dumps({"status": "error", "message": "Failed to extract text or file is empty."}) + "\n"
-                 return
+                yield json.dumps({"status": "error", "message": "未能提取到有效正文内容或文档为空"}) + "\n"
+                return
 
             yield json.dumps({"status": "progress", "message": "Analyzing content with LLM..."}) + "\n"
-
-            # Call LLM
-            client = AsyncOpenAI(api_key=conf.openai_api_key, base_url=conf.openai_base_url)
-            
             system_prompt = (
                 "You are a helpful assistant that summarizes documents. "
                 "Please provide a comprehensive summary of the following content in Markdown format. "
-                "Structure it with '## 摘要', '## 关键点', and '## 结论'. "
-                "If the document is technical or educational, try to extract key concepts. "
-                "IMPORTANT: You MUST answer in Simplified Chinese (简体中文), NO English allowed in the summary text. "
+                "IMPORTANT: You MUST answer in Simplified Chinese (简体中文). "
                 "Structure it with '## 标题', '## 摘要', '## 关键点', and '## 结论'. "
-                "At the very end, ON A NEW LINE, output a section '## Tags' followed by 3-5 keywords separated by commas. "
-                "Example:\n## 标题\n标题示例\n\n## 摘要\n...\n\n## Tags\n关键词1, 关键词2, 关键词3"
+                "At the very end, ON A NEW LINE, output a section '## Tags' followed by 3-5 keywords separated by commas."
             )
-            
-            # Truncate text if too long (simple heuristic, can be improved)
-            max_chars = 100000 
+            max_chars = 100000
             truncated_text = text_content[:max_chars]
             if len(text_content) > max_chars:
                 truncated_text += "\n...(content truncated)..."
 
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Here is the document content:\n\n{truncated_text}"}
-            ]
-
-            response = await client.chat.completions.create(
-                model=conf.llm_model,
-                messages=messages,
-                stream=True
-            )
-
             full_report = ""
-            async for chunk in response:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    content = chunk.choices[0].delta.content
-                    full_report += content
-
-            def _sanitize_title(s: str) -> str:
-                t = (s or "").strip()
-                t = re.sub(r"\s+", " ", t)
-                t = t.strip(" \t\r\n-—:：#")
-                return t[:80]
+            async with AsyncOpenAI(api_key=conf.openai_api_key, base_url=conf.openai_base_url) as client:
+                response = await client.chat.completions.create(
+                    model=conf.llm_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": f"Here is the document content:\n\n{truncated_text}"},
+                    ],
+                    stream=True,
+                )
+                async for chunk in response:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        full_report += chunk.choices[0].delta.content
 
             ai_title = ""
             title_match = re.search(r"^##\s*标题\s*\n+(.+?)(?:\n|$)", full_report, re.MULTILINE)
             if title_match:
-                ai_title = _sanitize_title(title_match.group(1))
+                ai_title = sanitize_display_title(title_match.group(1))[:80]
 
-            tags = []
-            print(f"[DEBUG] Full report length: {len(full_report)}")
-            tags_match = re.search(
-                r"^##\s*(?:Tags|标签|关键标签|关键词)\s*\n+(.*?)(?=^\s*##\s+|\Z)",
-                full_report,
-                re.IGNORECASE | re.DOTALL | re.MULTILINE,
-            )
-
-            content = ""
-            if tags_match:
-                content = (tags_match.group(1) or "").strip()
-            else:
-                lines = full_report.strip().split("\n")
-                tail = "\n".join(lines[-20:])
-                tags_match2 = re.search(r"(?:Tags|标签|关键词)\s*(?::|：)\s*(.*)", tail, re.IGNORECASE)
-                if tags_match2:
-                    content = (tags_match2.group(1) or "").strip()
-
-            if content:
-                print(f"[DEBUG] Found tags content: {content}")
-                content = re.sub(r"^\s*[-*•]\s*", "", content, flags=re.MULTILINE)
-                raw_tags = re.split(r"[,，;；、\n]+", content)
-                cleaned = []
-                for t in raw_tags:
-                    s = str(t or "").strip()
-                    s = s.lstrip("#").strip()
-                    if not s:
-                        continue
-                    if s.startswith("##"):
-                        continue
-                    cleaned.append(s)
-                uniq = []
-                seen = set()
-                for t in cleaned:
-                    if t in seen:
-                        continue
-                    seen.add(t)
-                    uniq.append(t)
-                tags = uniq[:5]
-                print(f"[DEBUG] Extracted tags: {tags}")
-            else:
-                print("[DEBUG] No tags found in report")
-
-            # Construct response data similar to video analysis structure for frontend compatibility
-            mime_type = ""
-            if file and file.content_type:
-                mime_type = (file.content_type or "").strip()
-            elif remote_content_type:
-                mime_type = remote_content_type
-
-            guessed, _ = mimetypes.guess_type(filename)
-            if not mime_type or mime_type.lower() == "application/octet-stream":
-                mime_type = (guessed or "").strip() or "application/octet-stream"
-            if ext == ".md":
-                mime_type = "text/markdown"
-            elif ext == ".txt" and (not guessed):
-                mime_type = "text/plain"
+            tags = extract_tags_from_markdown(full_report, max_tags=5)
+            preferred_ct = (file.content_type if file and file.content_type else remote_content_type) or ""
+            mime_type = _detect_document_mime(filename, ext, preferred_ct)
 
             title_preference = str(config_data.get("title_preference") or "").strip().lower()
             final_title = filename
             if title_preference != "filename" and ai_title:
-                if ext and not ai_title.lower().endswith(ext):
-                    final_title = f"{ai_title}{ext}"
-                else:
-                    final_title = ai_title
+                final_title = f"{ai_title}{ext}" if ext and not ai_title.lower().endswith(ext) else ai_title
 
-            data = {
+            result_data = {
                 "title": final_title,
                 "summary": full_report[:200] + "...",
-                "segments": [], 
-                "mind_map": {}, 
+                "segments": [],
+                "mind_map": {},
                 "raw_transcript": text_content,
                 "media_type": "document",
                 "mime_type": mime_type,
                 "tags": tags,
             }
 
-            # Save to MySQL
             try:
                 meta = {
-                    "config": _sanitize_config(config_data),
-                    "original_filename": filename
+                    "config": sanitize_config(config_data),
+                    "original_filename": filename,
                 }
                 if not file and (file_url or "").strip():
                     meta["original_url"] = (file_url or "").strip()
 
-                # Save asset and ai_analysis
-                await asyncio.to_thread(save_artifact_by_md5,
-                    video_md5=file_md5,
+                await asyncio.to_thread(
+                    save_artifact_by_md5,
+                    video_md5=doc_md5,
                     media_type="document",
                     asset_type="document",
                     mime_type=mime_type,
                     display_name=final_title,
-                    source_kind="minio" if minio_enabled() else "local",
+                    source_kind=source_kind,
                     source_ref=source_ref_path,
                     meta=meta,
                     artifact_type="ai_analysis",
-                    content_json=data
+                    content_json=result_data,
+                    artifact_meta=meta,
                 )
-                # Save report
-                await asyncio.to_thread(save_artifact_by_md5,
-                    video_md5=file_md5,
+                await asyncio.to_thread(
+                    save_artifact_by_md5,
+                    video_md5=doc_md5,
                     media_type="document",
                     asset_type="document",
                     meta=meta,
                     artifact_type="report_markdown",
-                    content_text=full_report
+                    content_text=full_report,
+                    artifact_meta=meta,
                 )
-                # Save transcript
-                await asyncio.to_thread(save_artifact_by_md5,
-                    video_md5=file_md5,
+                await asyncio.to_thread(
+                    save_artifact_by_md5,
+                    video_md5=doc_md5,
                     media_type="document",
                     asset_type="document",
-                    source_kind="minio" if minio_enabled() else "local",
+                    source_kind=source_kind,
                     source_ref=source_ref_path,
                     meta=meta,
                     artifact_type="raw_transcript",
-                    content_text=text_content
+                    content_text=text_content,
+                    artifact_meta=meta,
                 )
-            except Exception as e:
-                print(f"Error saving to MySQL: {e}")
-            
-            yield json.dumps({
-                "status": "success", 
-                "report": full_report,
-                "data": data,
-                "video_url": "", 
-                "video_md5": file_md5,
-                "message": "Analysis completed!"
-            }) + "\n"
+            except Exception as db_exc:
+                logger.warning("保存文档分析结果到 MySQL 失败: %s", db_exc)
 
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            yield json.dumps({"status": "error", "message": str(e)}) + "\n"
+            yield json.dumps(
+                {
+                    "status": "success",
+                    "report": full_report,
+                    "data": result_data,
+                    "video_url": "",
+                    "video_md5": doc_md5,
+                    "message": "Analysis completed!",
+                }
+            ) + "\n"
+        except Exception as exc:
+            logger.exception("文档分析失败: %s", exc)
+            yield json.dumps({"status": "error", "message": str(exc)}) + "\n"
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
-                except:
+                except OSError:
                     pass
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
+
 @router.post("/import_file_url")
 async def import_file_url(data: dict):
-    url = data.get("url")
+    """从受安全校验的外链导入文档并提取纯文本。"""
+    url = str((data or {}).get("url") or "").strip()
     if not url:
-        return {"error": "URL is required"}
-    
-    # Simple download logic (supports PDF, DOCX, PPTX, TXT, MD)
-    import aiohttp
-    
+        raise HTTPException(status_code=400, detail="URL is required")
+
+    tmp_path = None
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                     return {"error": f"Failed to download file: {resp.status}"}
-                
-                content = await resp.read()
-                
-                # Determine extension from URL or Content-Type
-                from urllib.parse import urlparse
-                path = urlparse(url).path
-                ext = os.path.splitext(path)[1].lower()
-                if not ext:
-                    # Try to guess from content-type
-                    ct = resp.headers.get('Content-Type', '').lower()
-                    if 'pdf' in ct: ext = '.pdf'
-                    elif 'word' in ct: ext = '.docx'
-                    elif 'presentation' in ct or 'powerpoint' in ct: ext = '.pptx'
-                    elif 'text' in ct: ext = '.txt'
-                    elif 'markdown' in ct: ext = '.md'
-                    else: ext = '.txt' # Default
-                
-                # Extract text
-                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                    tmp.write(content)
-                    tmp_path = tmp.name
-                
-                text = await asyncio.to_thread(_extract_text, tmp_path, ext)
-                
-                # Clean up temp file
-                try:
-                    os.remove(tmp_path)
-                except:
-                    pass
-                
-                return {
-                    "status": "success",
-                    "file_url": url, # Return original URL for PDF iframe if applicable
-                    "file_content": text,
-                    "file_type": ext,
-                    "message": "File imported successfully"
-                }
-    except Exception as e:
-        return {"error": str(e)}
+        content, content_type, final_url = await async_safe_download_bytes(
+            url,
+            max_bytes=DEFAULT_MAX_FILE_BYTES,
+            timeout_sec=30.0,
+            allow_minio_host=True,
+        )
+        ext = _infer_ext_from_url(final_url, content_type)
+        if ext in (".txt", "") and content.lstrip().startswith(b"%PDF"):
+            ext = ".pdf"
+        ext = _validate_document_extension(ext)
+
+        with tempfile.NamedTemporaryFile(prefix="leader-imp-", suffix=ext, delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        text = await asyncio.to_thread(extract_document_text, tmp_path, ext)
+        return {
+            "status": "success",
+            "file_url": final_url,
+            "file_content": text,
+            "file_type": ext,
+            "message": "File imported successfully",
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("外链文档导入失败: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass

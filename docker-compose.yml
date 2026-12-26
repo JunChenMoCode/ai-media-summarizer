@@ -7,7 +7,8 @@ services:
     ports:
       - "80:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - leader-net
 
@@ -19,7 +20,8 @@ services:
     ports:
       - "18000:18000"
     volumes:
-      - ./model:/app/model  # 挂载模型目录，避免重复下载
+      - ./model:/app/model      # 挂载模型目录，避免重复下载
+      - ./storage:/app/storage  # 持久化本地上传文档（无 MinIO 回退场景）
     environment:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
@@ -27,10 +29,19 @@ services:
       - MINIO_PUBLIC_BASE_URL=http://localhost:9000 # 浏览器访问地址
       # 其他环境变量请在 .env 中配置，或者在这里覆盖
     env_file:
-      - .env
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
     depends_on:
-      - mysql
-      - minio
+      mysql:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     networks:
       - leader-net
 
@@ -40,8 +51,14 @@ services:
     command: --default-authentication-plugin=mysql_native_password
     restart: always
     environment:
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_DATABASE: zongjie
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-zongjie}
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
     volumes:
       - mysql_data:/var/lib/mysql
     networks:
@@ -55,8 +72,14 @@ services:
       - "9000:9000" # API 端口
       - "9001:9001" # 控制台端口
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
     volumes:
       - minio_data:/data
     networks:

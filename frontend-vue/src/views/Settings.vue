@@ -145,7 +145,7 @@
         </div>
 
         <div class="form-footer">
-          <a-button type="primary" html-type="submit" size="large" class="save-btn">
+          <a-button type="primary" html-type="submit" size="large" :loading="saving" class="save-btn">
             Save Configuration
           </a-button>
         </div>
@@ -155,11 +155,13 @@
 </template>
 
 <script setup>
-import { reactive } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { useConfigStore } from '../stores/config'
 import { Message } from '@arco-design/web-vue'
+import { normalizeBackendBaseUrl } from '../utils/backendUrl'
 
 const configStore = useConfigStore()
+const saving = ref(false)
 
 const form = reactive({
   backend_base_url: configStore.backend_base_url,
@@ -176,51 +178,80 @@ const form = reactive({
   capture_offset: configStore.capture_offset,
 })
 
-const handleSave = async (e) => {
-  if (e && typeof e.preventDefault === 'function') {
-    e.preventDefault()
+// 监听启动期异步 fetchConfig() 完成后的 store 变化，自动回填表单
+watch(
+  () => ({
+    backend_base_url: configStore.backend_base_url,
+    openai_api_key: configStore.openai_api_key,
+    openai_base_url: configStore.openai_base_url,
+    llm_model: configStore.llm_model,
+    ocr_engine: configStore.ocr_engine,
+    vl_model: configStore.vl_model,
+    vl_base_url: configStore.vl_base_url,
+    vl_api_key: configStore.vl_api_key,
+    model_size: configStore.model_size,
+    device: configStore.device,
+    compute_type: configStore.compute_type,
+    capture_offset: configStore.capture_offset,
+  }),
+  (nextCfg) => {
+    Object.assign(form, nextCfg)
+  },
+)
+
+/**
+ * 响应 Arco Form 提交事件：优先检查表单字段校验错误，防止必填项为空仍提交。
+ */
+const handleSave = async ({ errors } = {}) => {
+  if (errors) {
+    Message.warning('请先补全必填配置项')
+    return
   }
-  configStore.updateConfig(form)
-  const base = (form.backend_base_url || '').replace(/\/+$/, '')
-  if (base) {
-    try {
-      const payload = {
-        openai_api_key: form.openai_api_key,
-        openai_base_url: form.openai_base_url,
-        llm_model: form.llm_model,
-        ocr_engine: form.ocr_engine,
-        vl_model: form.vl_model,
-        vl_base_url: form.vl_base_url,
-        vl_api_key: form.vl_api_key,
-        model_size: form.model_size,
-        device: form.device,
-        compute_type: form.compute_type,
-        capture_offset: form.capture_offset,
-      }
-      const res = await fetch(`${base}/tasks/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config: payload }),
-      })
-      if (!res.ok) {
-        const text = await res.text()
-        throw new Error(text || `HTTP ${res.status}`)
-      }
-      Message.success({
-        content: 'Configuration saved successfully',
-        closable: true
-      })
-    } catch (err) {
-      Message.error({
-        content: `Save failed: ${err.message || err}`,
-        closable: true
-      })
-    }
-  } else {
+  configStore.updateConfig({ ...form })
+  const base = normalizeBackendBaseUrl(form.backend_base_url)
+  if (!base) {
     Message.warning({
       content: 'Please set backend URL first',
-      closable: true
+      closable: true,
     })
+    return
+  }
+
+  saving.value = true
+  try {
+    const payload = {
+      openai_api_key: form.openai_api_key,
+      openai_base_url: form.openai_base_url,
+      llm_model: form.llm_model,
+      ocr_engine: form.ocr_engine,
+      vl_model: form.vl_model,
+      vl_base_url: form.vl_base_url,
+      vl_api_key: form.vl_api_key,
+      model_size: form.model_size,
+      device: form.device,
+      compute_type: form.compute_type,
+      capture_offset: form.capture_offset,
+    }
+    const res = await fetch(`${base}/tasks/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: payload }),
+    })
+    if (!res.ok) {
+      const text = await res.text()
+      throw new Error(text || `HTTP ${res.status}`)
+    }
+    Message.success({
+      content: 'Configuration saved successfully',
+      closable: true,
+    })
+  } catch (err) {
+    Message.error({
+      content: `Save failed: ${err.message || err}`,
+      closable: true,
+    })
+  } finally {
+    saving.value = false
   }
 }
 </script>

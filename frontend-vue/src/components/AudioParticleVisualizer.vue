@@ -2,7 +2,7 @@
   <div ref="rootRef" :class="rootClass" @pointerdown="handlePointerDown">
     <canvas ref="canvasRef" class="apv-canvas"></canvas>
     <div v-if="props.variant === 'radial'" class="apv-inner">
-      <div class="apv-semicircle">
+      <div class="apv-semicircle" :class="{ 'apv-paused': !props.active || mediaPaused }">
         <div>
           <div>
             <div>
@@ -29,6 +29,13 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 
+/**
+ * 复用每个 <audio>/<video> 对应的 Web Audio 节点图。
+ * 规范要求单个 HTMLMediaElement 终身只能绑定一次 createMediaElementSource，
+ * 通过 WeakMap 缓存可避免反复开关 active 或重新挂载时触发 InvalidStateError 导致静音崩溃。
+ */
+const MEDIA_AUDIO_GRAPH_CACHE = new WeakMap()
+
 const props = defineProps({
   mediaEl: { type: Object, default: null },
   active: { type: Boolean, default: true },
@@ -51,18 +58,17 @@ const rootClass = computed(() => [
 
 const showHint = computed(() => props.showHint && props.interactive)
 
-const mediaPaused = computed(() => {
-  const el = props.mediaEl
-  return el ? !!el.paused : true
-})
+// 使用响应式状态同步原生媒体元素的播放/暂停事件，避免 computed 读取非响应式 el.paused 失灵
+const mediaPaused = ref(true)
+const audioError = ref('')
+const noSignal = ref(false)
+const hasBoundMedia = ref(false)
 
 let resizeObserver = null
 let rafId = 0
 let canvasCtx = null
-
 let audioCtx = null
 let analyser = null
-let sourceNode = null
 let freq = null
 let timeData = null
 let boundEl = null
@@ -70,23 +76,19 @@ let boundEl = null
 let width = 0
 let height = 0
 let dpr = 1
-
-const audioError = ref('')
-const noSignal = ref(false)
 let noSignalSince = 0
+let energySmoothed = 0
 
 const statusText = computed(() => {
   if (!props.active) return ''
   if (audioError.value) return audioError.value
-  if (!boundEl) return ''
+  if (!hasBoundMedia.value) return ''
   if (mediaPaused.value) return '点击播放以激活特效'
   if (noSignal.value) return '当前音源无法读取频谱（可能缺少 CORS），已启用模拟跳动'
   return ''
 })
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v))
-
-const rand = (min, max) => min + Math.random() * (max - min)
 
 const ensureCanvas = () => {
   const canvas = canvasRef.value
@@ -113,119 +115,145 @@ const ensureCanvas = () => {
   if (canvasCtx) {
     canvasCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
   }
-
-  initParticles()
 }
 
-const initParticles = () => {}
+/**
+ * 挂起音频上下文而不销毁 MediaElementAudioSourceNode，确保再次激活可无缝恢复。
+ */
+const suspendAudioGraph = async () => {
+  try {
+    if (audioCtx && audioCtx.state === 'running') {
+      await audioCtx.suspend()
+    }
+  } catch {}
+}
 
-const teardownAudioGraph = () => {
+/**
+ * 解除当前组件对媒体元素的事件监听，但保留 WeakMap 中的音频节点复用能力。
+ */
+const detachMediaEvents = () => {
   if (boundEl) {
     boundEl.removeEventListener('play', handleMediaPlay)
     boundEl.removeEventListener('pause', handleMediaPause)
     boundEl.removeEventListener('ended', handleMediaPause)
   }
   boundEl = null
-
-  try {
-    if (sourceNode) sourceNode.disconnect()
-  } catch (e) {}
-  try {
-    if (analyser) analyser.disconnect()
-  } catch (e) {}
-
-  sourceNode = null
+  hasBoundMedia.value = false
+  mediaPaused.value = true
+  audioCtx = null
   analyser = null
   freq = null
   timeData = null
-  audioError.value = ''
   noSignal.value = false
   noSignalSince = 0
-
-  try {
-    if (audioCtx) audioCtx.close()
-  } catch (e) {}
-  audioCtx = null
 }
 
+/**
+ * 懒初始化或复用目标媒体元素的 Web Audio 频谱图。
+ */
 const ensureAudioGraph = async () => {
   const el = props.mediaEl
   if (!el) return
-  if (audioCtx && analyser && sourceNode) return
+
+  const cached = MEDIA_AUDIO_GRAPH_CACHE.get(el)
+  if (cached && cached.audioCtx.state !== 'closed') {
+    audioCtx = cached.audioCtx
+    analyser = cached.analyser
+    freq = cached.freq
+    timeData = cached.timeData
+    audioError.value = ''
+    if (audioCtx.state === 'suspended') {
+      try {
+        await audioCtx.resume()
+      } catch {}
+    }
+    return
+  }
 
   const Ctx = window.AudioContext || window.webkitAudioContext
   if (!Ctx) return
 
   try {
     const ctx = new Ctx()
-    const a = ctx.createAnalyser()
-    a.fftSize = 2048
-    a.smoothingTimeConstant = 0.78
+    const nextAnalyser = ctx.createAnalyser()
+    nextAnalyser.fftSize = 2048
+    nextAnalyser.smoothingTimeConstant = 0.78
 
-    const src = ctx.createMediaElementSource(el)
-    src.connect(a)
-    src.connect(ctx.destination)
+    const sourceNode = ctx.createMediaElementSource(el)
+    sourceNode.connect(nextAnalyser)
+    sourceNode.connect(ctx.destination)
 
-    audioCtx = ctx
-    analyser = a
-    sourceNode = src
-    freq = new Uint8Array(a.frequencyBinCount)
-    timeData = new Uint8Array(a.fftSize)
+    const graph = {
+      audioCtx: ctx,
+      analyser: nextAnalyser,
+      sourceNode,
+      freq: new Uint8Array(nextAnalyser.frequencyBinCount),
+      timeData: new Uint8Array(nextAnalyser.fftSize),
+    }
+    MEDIA_AUDIO_GRAPH_CACHE.set(el, graph)
+
+    audioCtx = graph.audioCtx
+    analyser = graph.analyser
+    freq = graph.freq
+    timeData = graph.timeData
     audioError.value = ''
-    initParticles()
 
     if (audioCtx.state === 'suspended') {
       try {
         await audioCtx.resume()
-      } catch (e) {}
+      } catch {}
     }
   } catch (e) {
     const msg = String(e?.message || e || '')
-    if (msg) {
-      audioError.value = msg.includes('cross') || msg.includes('CORS') ? '音频源跨域受限，无法读取频谱' : msg
-    } else {
-      audioError.value = '音频可视化初始化失败'
-    }
-    teardownAudioGraph()
+    audioError.value = msg.includes('cross') || msg.includes('CORS')
+      ? '音频源跨域受限，无法读取频谱'
+      : (msg || '音频可视化初始化失败')
   }
 }
 
+const stopRafLoop = () => {
+  if (rafId) {
+    cancelAnimationFrame(rafId)
+    rafId = 0
+  }
+}
+
+const startRafLoop = () => {
+  if (rafId || !props.active || document.hidden) return
+  rafId = requestAnimationFrame(drawFrame)
+}
+
 const handlePointerDown = async () => {
-  if (!props.interactive) return
-  if (!props.active) return
+  if (!props.interactive || !props.active) return
   await ensureAudioGraph()
-  try {
-    if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume()
-  } catch (e) {}
+  startRafLoop()
 }
 
 const unlock = async () => {
   if (!props.active) return
   await ensureAudioGraph()
-  try {
-    if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume()
-  } catch (e) {}
+  startRafLoop()
 }
 
 const handleMediaPlay = async () => {
+  mediaPaused.value = false
   if (!props.active) return
   await ensureAudioGraph()
-  try {
-    if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume()
-  } catch (e) {}
+  startRafLoop()
 }
 
 const handleMediaPause = async () => {
-  try {
-    if (audioCtx && audioCtx.state === 'running') await audioCtx.suspend()
-  } catch (e) {}
+  mediaPaused.value = true
+  await suspendAudioGraph()
 }
 
 const attachToMediaEl = (el) => {
   if (!el) return
   if (boundEl === el) return
-  teardownAudioGraph()
+  detachMediaEvents()
   boundEl = el
+  hasBoundMedia.value = true
+  mediaPaused.value = !!el.paused
   boundEl.addEventListener('play', handleMediaPlay, { passive: true })
   boundEl.addEventListener('pause', handleMediaPause, { passive: true })
   boundEl.addEventListener('ended', handleMediaPause, { passive: true })
@@ -233,8 +261,6 @@ const attachToMediaEl = (el) => {
     handleMediaPlay()
   }
 }
-
-let energySmoothed = 0
 
 const computeEnergy = () => {
   const el = boundEl
@@ -279,15 +305,15 @@ const computeEnergy = () => {
     mid += freq[i]
     midN++
   }
-  const lowE = lowN ? (low / lowN) / 255 : 0
-  const midE = midN ? (mid / midN) / 255 : 0
+  const lowE = lowN ? low / lowN / 255 : 0
+  const midE = midN ? mid / midN / 255 : 0
 
   return clamp(rms * 1.4 + lowE * 0.9 + midE * 0.35, 0, 1)
 }
 
 const drawFrame = () => {
-  if (!props.active) {
-    rafId = requestAnimationFrame(drawFrame)
+  if (!props.active || document.hidden) {
+    rafId = 0
     return
   }
 
@@ -301,8 +327,8 @@ const drawFrame = () => {
   const rawEnergy = computeEnergy()
   if (noSignal.value && boundEl && !boundEl.paused) {
     const t = performance.now() / 1000
-    const synth = 0.22 + 0.18 * Math.sin(t * 2.0) + 0.10 * Math.sin(t * 6.3)
-    energySmoothed = energySmoothed * 0.90 + clamp(synth, 0, 1) * 0.10
+    const synth = 0.22 + 0.18 * Math.sin(t * 2.0) + 0.1 * Math.sin(t * 6.3)
+    energySmoothed = energySmoothed * 0.9 + clamp(synth, 0, 1) * 0.1
   } else {
     energySmoothed = energySmoothed * 0.86 + rawEnergy * 0.14
   }
@@ -337,14 +363,15 @@ const drawFrame = () => {
     for (let i = 0; i < barCount; i++) {
       const t = barCount <= 1 ? 0 : i / barCount
       const ang = t * Math.PI * 2 - Math.PI * 0.5
-
       const bin = freq ? Math.floor(t * Math.min(freq.length - 1, 240)) : 0
-      const ampRaw = !noSignal.value && freq ? (freq[clamp(bin, 0, freq.length - 1)] / 255) : clamp(energy * (0.45 + 0.55 * Math.sin((i * 0.18) + performance.now() / 190)), 0, 1)
+      const ampRaw =
+        !noSignal.value && freq
+          ? freq[clamp(bin, 0, freq.length - 1)] / 255
+          : clamp(energy * (0.45 + 0.55 * Math.sin(i * 0.18 + performance.now() / 190)), 0, 1)
       const amp = clamp(Math.pow(ampRaw, 1.45) * (0.35 + energy * 0.95), 0, 1)
 
       const r0 = innerR
       const r1 = innerR + amp * maxDelta
-
       const x0 = cx + Math.cos(ang) * r0
       const y0 = cy + Math.sin(ang) * r0
       const x1 = cx + Math.cos(ang) * r1
@@ -368,7 +395,7 @@ const drawFrame = () => {
       }
     }
   } else {
-    const baseY = height * 0.60
+    const baseY = height * 0.6
     const maxH = height * 0.42
     const barCount = clamp(Math.floor(width / Math.max(8, props.barDensity)), 52, 140)
     const barW = width / barCount
@@ -390,26 +417,26 @@ const drawFrame = () => {
     for (let i = 0; i < barCount; i++) {
       const t = barCount <= 1 ? 0 : i / (barCount - 1)
       const bin = freq ? Math.floor(t * Math.min(freq.length - 1, 220)) : 0
-      const ampRaw = !noSignal.value && freq ? (freq[clamp(bin, 0, freq.length - 1)] / 255) : clamp(energy * (0.45 + 0.55 * Math.sin((i * 0.22) + performance.now() / 170)), 0, 1)
-      const amp = clamp(Math.pow(ampRaw, 1.55) * (0.40 + energy * 0.95), 0, 1)
+      const ampRaw =
+        !noSignal.value && freq
+          ? freq[clamp(bin, 0, freq.length - 1)] / 255
+          : clamp(energy * (0.45 + 0.55 * Math.sin(i * 0.22 + performance.now() / 170)), 0, 1)
+      const amp = clamp(Math.pow(ampRaw, 1.55) * (0.4 + energy * 0.95), 0, 1)
 
       const h = amp * maxH
       const x = i * barW + barW * 0.5
-      const y0 = baseY
-      const y1 = baseY - h
-
       ctx.strokeStyle = g
       ctx.beginPath()
-      ctx.moveTo(x, y0)
-      ctx.lineTo(x, y1)
+      ctx.moveTo(x, baseY)
+      ctx.lineTo(x, baseY - h)
       ctx.stroke()
 
       if (amp > 0.55) {
         ctx.strokeStyle = gl
         ctx.lineWidth = lineW * 2.2
         ctx.beginPath()
-        ctx.moveTo(x, y0)
-        ctx.lineTo(x, y1)
+        ctx.moveTo(x, baseY)
+        ctx.lineTo(x, baseY - h)
         ctx.stroke()
         ctx.lineWidth = lineW
       }
@@ -418,6 +445,14 @@ const drawFrame = () => {
 
   ctx.globalCompositeOperation = 'source-over'
   rafId = requestAnimationFrame(drawFrame)
+}
+
+const handleVisibilityChange = () => {
+  if (document.hidden) {
+    stopRafLoop()
+  } else if (props.active) {
+    startRafLoop()
+  }
 }
 
 watch(
@@ -430,12 +465,14 @@ watch(
 
 watch(
   () => props.active,
-  (v) => {
-    if (!v) {
-      teardownAudioGraph()
+  (isActive) => {
+    if (!isActive) {
+      stopRafLoop()
+      suspendAudioGraph()
       return
     }
     if (props.mediaEl) attachToMediaEl(props.mediaEl)
+    startRafLoop()
   },
 )
 
@@ -446,19 +483,23 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => ensureCanvas())
     resizeObserver.observe(root)
   }
-  rafId = requestAnimationFrame(drawFrame)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  if (props.active) {
+    startRafLoop()
+  }
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   if (resizeObserver) {
     try {
       resizeObserver.disconnect()
-    } catch (e) {}
+    } catch {}
   }
   resizeObserver = null
-  if (rafId) cancelAnimationFrame(rafId)
-  rafId = 0
-  teardownAudioGraph()
+  stopRafLoop()
+  suspendAudioGraph()
+  detachMediaEvents()
 })
 
 defineExpose({ unlock })
@@ -516,6 +557,12 @@ defineExpose({ unlock })
   border-radius: 50%;
   position: relative;
   overflow: hidden;
+}
+
+/* 暂停或非活跃时暂停 CSS 旋转合成，节省 GPU 开销 */
+.apv-semicircle.apv-paused,
+.apv-semicircle.apv-paused div {
+  animation-play-state: paused;
 }
 
 .apv-semicircle div {

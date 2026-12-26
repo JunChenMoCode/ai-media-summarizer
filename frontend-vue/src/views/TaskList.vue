@@ -132,15 +132,18 @@ import { useRouter } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import { IconRefresh, IconPlayCircle, IconFile } from '@arco-design/web-vue/es/icon'
 import { useConfigStore } from '../stores/config'
+import { normalizeBackendBaseUrl } from '../utils/backendUrl'
 
 const router = useRouter()
 const configStore = useConfigStore()
-const backendBaseUrl = computed(() => (configStore.backend_base_url || '').replace(/\/+$/, ''))
+const backendBaseUrl = computed(() => normalizeBackendBaseUrl(configStore.backend_base_url))
 
 const tasks = ref([])
 const fileInputRef = ref(null)
 const uploadType = ref('video')
 let pollTimer = null
+let activeFetchController = null
+let fetchSeq = 0
 
 const showTitleModal = ref(false)
 const titlePreference = ref('ai')
@@ -173,7 +176,7 @@ const triggerUpload = (type) => {
   if (fileInputRef.value) {
     fileInputRef.value.accept = type === 'video' 
       ? 'video/*,audio/*' 
-      : '.pdf,.docx,.doc,.pptx,.ppt,.txt,.md'
+      : '.pdf,.docx,.pptx,.txt,.md'
     fileInputRef.value.click()
   }
 }
@@ -218,113 +221,139 @@ const startBatchUpload = async () => {
 }
 
 const uploadAndEnqueue = async (file, type) => {
-  // Force refresh config from localStorage to ensure latest values
-  const getCfg = (key, storeVal) => {
-      const local = localStorage.getItem(key)
-      return (local !== null && local !== undefined) ? local : storeVal
+  const cleanOpt = (val) => {
+    if (val === null || val === undefined) return null
+    const s = String(val).trim()
+    return !s || s === 'null' || s === 'undefined' ? null : s
   }
-
+  const offsetVal = configStore.capture_offset
   const taskConfig = {
-      openai_api_key: getCfg('openai_api_key', configStore.openai_api_key),
-      openai_base_url: getCfg('openai_base_url', configStore.openai_base_url),
-      llm_model: getCfg('llm_model', configStore.llm_model),
-      ocr_engine: getCfg('ocr_engine', configStore.ocr_engine),
-      vl_model: getCfg('vl_model', configStore.vl_model),
-      vl_base_url: getCfg('vl_base_url', configStore.vl_base_url),
-      vl_api_key: getCfg('vl_api_key', configStore.vl_api_key),
-      model_size: getCfg('model_size', configStore.model_size),
-      device: getCfg('device', configStore.device),
-      compute_type: getCfg('compute_type', configStore.compute_type),
-      capture_offset: parseFloat(getCfg('capture_offset', configStore.capture_offset)) || 5.0,
-      title_preference: titlePreference.value
+    openai_api_key: configStore.openai_api_key || '',
+    openai_base_url: configStore.openai_base_url || '',
+    llm_model: configStore.llm_model || '',
+    ocr_engine: configStore.ocr_engine || 'vl',
+    vl_model: configStore.vl_model || '',
+    vl_base_url: configStore.vl_base_url || '',
+    vl_api_key: configStore.vl_api_key || '',
+    model_size: cleanOpt(configStore.model_size),
+    device: cleanOpt(configStore.device),
+    compute_type: cleanOpt(configStore.compute_type),
+    capture_offset: typeof offsetVal === 'number' && Number.isFinite(offsetVal) ? offsetVal : null,
+    title_preference: titlePreference.value,
   }
-
-  console.log('>>> Submitting task config:', taskConfig)
 
   if (!taskConfig.openai_api_key) {
     Message.warning('未检测到前端 API Key，将使用后端环境变量配置')
-    // 强制阻止提交，如果用户确实想用后端的 Key，可以注释掉这行。但既然用户在问为什么没生效，那说明他不想用后端的。
-    // 为了不完全阻断，我们还是允许提交，但日志已经足够明显。
-  } else {
-    Message.success('前端 API Key 检测成功，准备提交任务')
-    console.log('>>> API Key detected:', taskConfig.openai_api_key.substring(0, 8) + '...')
   }
 
-  // 1. Get Presign URL
+  // 1. 获取 MinIO 直传预签名地址
   const presignRes = await fetch(`${backendBaseUrl.value}/minio/presign_upload`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ filename: file.name })
+    body: JSON.stringify({ filename: file.name }),
   })
-  
   if (!presignRes.ok) throw new Error('Failed to get upload URL')
-  const { upload_url, video_url } = await presignRes.json()
+  const { upload_url, object_key, video_url } = await presignRes.json()
 
-  // 2. Upload to MinIO
+  // 2. 直传文件至对象存储
   const uploadRes = await fetch(upload_url, {
     method: 'PUT',
-    body: file
+    body: file,
   })
-  
   if (!uploadRes.ok) throw new Error('Failed to upload file to storage')
 
-  // 3. Enqueue Task
-  // Use video_url (presigned GET url) so backend can download it generically
+  // 3. 优先提交 MinIO object_key（兼容 Docker 内外网环境，且避免后端重复转存原视频）
   const enqueueRes = await fetch(`${backendBaseUrl.value}/tasks/enqueue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ 
-      url: video_url, 
+    body: JSON.stringify({
+      url: object_key || video_url,
       type: type === 'video' ? 'video' : 'file',
-      config: taskConfig
-    })
+      config: taskConfig,
+    }),
   })
 
   if (!enqueueRes.ok) throw new Error('Failed to create task')
   Message.success(`任务已添加: ${file.name}`)
 }
 
+/**
+ * 分页拉取后台任务列表，使用 AbortController 与序号防重入，避免旧页慢响应覆盖当前页。
+ */
 const fetchTasks = async () => {
+  const seq = ++fetchSeq
+  if (activeFetchController) {
+    activeFetchController.abort()
+  }
+  const controller = new AbortController()
+  activeFetchController = controller
+
   try {
     const params = new URLSearchParams({
       page: pagination.current,
-      size: pagination.pageSize
+      size: pagination.pageSize,
     })
-    const res = await fetch(`${backendBaseUrl.value}/tasks?${params}`)
-    if (res.ok) {
-      const data = await res.json()
-      if (Array.isArray(data)) {
-        // Fallback for old API response
-        tasks.value = data
-        pagination.total = data.length
-      } else if (data && data.items) {
-        // New paginated response
-        tasks.value = data.items
-        pagination.total = data.total
-        pagination.current = data.page
-        pagination.pageSize = data.size
-      }
+    const res = await fetch(`${backendBaseUrl.value}/tasks?${params}`, {
+      signal: controller.signal,
+    })
+    if (!res.ok || seq !== fetchSeq) return
+
+    const data = await res.json()
+    if (seq !== fetchSeq) return
+
+    if (Array.isArray(data)) {
+      tasks.value = data
+      pagination.total = data.length
+    } else if (data && Array.isArray(data.items)) {
+      tasks.value = data.items
+      pagination.total = data.total
     }
   } catch (e) {
-    console.error('Failed to fetch tasks', e)
+    if (e?.name !== 'AbortError') {
+      console.error('Failed to fetch tasks', e)
+    }
+  } finally {
+    if (activeFetchController === controller) {
+      activeFetchController = null
+    }
   }
 }
 
 const startPolling = () => {
+  stopPolling()
   fetchTasks()
-  pollTimer = setInterval(fetchTasks, 2000)
+  pollTimer = setInterval(() => {
+    if (!document.hidden) {
+      fetchTasks()
+    }
+  }, 2000)
 }
 
 const stopPolling = () => {
-  if (pollTimer) clearInterval(pollTimer)
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  if (activeFetchController) {
+    activeFetchController.abort()
+    activeFetchController = null
+  }
+}
+
+const handleVisibilityChange = () => {
+  if (!document.hidden) {
+    fetchTasks()
+  }
 }
 
 onMounted(() => {
   startPolling()
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
 onUnmounted(() => {
   stopPolling()
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 
 const getStatusColor = (status) => {

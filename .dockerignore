@@ -1,0 +1,26 @@
+# 禁止将敏感配置、本地大文件与前端依赖打入后端容器镜像
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+model/
+storage/
+public/
+fast_output/
+web_uploads/
+frontend-vue/
+bilibili-extension/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.mp3
+*.wav
+*.log

@@ -65,7 +65,6 @@
 <script setup>
 import { computed, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Message } from '@arco-design/web-vue'
 import AIBackground from '../components/AIBackground.vue'
 import { useConfigStore } from '../stores/config'
 import headerImg from '../assert/headr.png'
@@ -75,9 +74,7 @@ import {
   IconBarChart, 
   IconHistory, 
   IconSettings,
-  IconStarFill,
   IconExport,
-  IconSearch,
   IconSunFill,
   IconMoonFill,
   IconList,
@@ -107,12 +104,10 @@ const selectedKey = computed(() => {
   return route.name
 })
 
-const pageTitle = computed(() => {
-  if (route.name === 'Settings') return 'Settings'
-  return 'Dashboard'
-})
-
-const isAiSummaryPage = computed(() => route.name === 'AiVideoSummary')
+// 在全屏不透明背景或重型分析工作台页面关闭后台粒子画布，节省 CPU/GPU 开销
+const isAiSummaryPage = computed(() =>
+  ['AiVideoSummary', 'AiFileSummary', 'Dashboard'].includes(String(route.name || '')),
+)
 const isDark = computed(() => configStore.theme === 'dark')
 
 const handleMenuClick = (key) => {

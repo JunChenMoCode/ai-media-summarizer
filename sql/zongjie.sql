@@ -26,7 +26,8 @@ CREATE TABLE `app_config`  (
   `config_json` json NULL,
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`) USING BTREE
+  PRIMARY KEY (`id`) USING BTREE,
+  INDEX `idx_task_queue_created_at`(`created_at` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
 -- ----------------------------
@@ -46,6 +47,7 @@ CREATE TABLE `media_artifacts`  (
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_media_artifacts_asset_type_ver`(`asset_id` ASC, `artifact_type` ASC, `artifact_version` ASC) USING BTREE,
   INDEX `idx_media_artifacts_asset_id`(`asset_id` ASC) USING BTREE,
+  INDEX `idx_media_artifacts_type_asset`(`artifact_type` ASC, `asset_id` ASC, `artifact_version` ASC) USING BTREE,
   CONSTRAINT `fk_media_artifacts_asset_id` FOREIGN KEY (`asset_id`) REFERENCES `media_assets` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT
 ) ENGINE = InnoDB AUTO_INCREMENT = 305 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
@@ -70,6 +72,8 @@ CREATE TABLE `media_assets`  (
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_media_assets_md5`(`md5` ASC) USING BTREE,
   INDEX `fk_media_assets_folder_id`(`folder_id` ASC) USING BTREE,
+  INDEX `idx_media_assets_updated_at`(`updated_at` ASC) USING BTREE,
+  INDEX `idx_media_assets_folder_updated`(`folder_id` ASC, `updated_at` ASC) USING BTREE,
   CONSTRAINT `fk_media_assets_folder_id` FOREIGN KEY (`folder_id`) REFERENCES `media_folders` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT
 ) ENGINE = InnoDB AUTO_INCREMENT = 305 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
@@ -104,7 +108,8 @@ CREATE TABLE `task_queue`  (
   `config_json` json NULL,
   `logs_json` json NULL,
   `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`) USING BTREE
+  PRIMARY KEY (`id`) USING BTREE,
+  INDEX `idx_task_queue_created_at`(`created_at` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
 SET FOREIGN_KEY_CHECKS = 1;

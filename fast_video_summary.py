@@ -1,266 +1,382 @@
-import os
-import cv2
-import time
+"""
+音视频极速分析引擎（音频直提 + Faster-Whisper ASR + LLM 结构化分段 + 并行最佳帧截图）。
+
+改进要点：
+1. 全局 Whisper 模型缓存加线程锁 + 白名单校验，杜绝并发加载 OOM 与任意模型路径注入；
+2. HF_ENDPOINT 改用 setdefault，尊重用户自定义环境变量；
+3. 当外部已传入完整 config 时不再重复查询数据库；
+4. 修复 capture_frame 的 fps==0 除零与 total_frames==0 越界 Bug；
+5. 修复 _ffmpeg_grab 硬编码 "ffmpeg"、无 timeout 与命令行参数注入隐患；
+6. 修复 parallel_screenshots 忽略截图失败导致写入 404 坏图路径的问题；
+7. 修复 _repair_json_text 误替换合法 JSON 字符串内中文引号的问题；
+8. run() 使用 finally 确保临时音频文件与 OpenAI 客户端连接池在任何退出路径均被释放。
+"""
+
+from __future__ import annotations
+
 import json
+import os
 import re
-import ffmpeg
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+
+import cv2
+import ffmpeg
+from dotenv import load_dotenv
 from faster_whisper import WhisperModel
 from openai import OpenAI
-from dotenv import load_dotenv
 
-# 尝试自动配置 ffmpeg 路径
+# 自动探测 imageio-ffmpeg 内置二进制路径
+_FFMPEG_BIN = "ffmpeg"
 try:
     import imageio_ffmpeg
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    os.environ["PATH"] += os.pathsep + os.path.dirname(ffmpeg_exe)
+
+    _FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
+    os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + os.path.dirname(_FFMPEG_BIN)
 except ImportError:
     pass
 
-# 加载环境变量
 load_dotenv()
 
-# 设置 HF 镜像，解决国内网络连接问题
-os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+# 仅在用户未显式配置 HF_ENDPOINT 时提供国内镜像默认值
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
-# ================= 配置区域 =================
 VIDEO_PATH = os.getenv("VIDEO_PATH", "input.mp4")
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "output")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.siliconflow.cn/v1")
 
-# ASR 设置
-MODEL_SIZE = os.getenv("MODEL_SIZE", "medium")    # 追求速度可用 "small"，追求质量用 "medium", "large-v3"
-DEVICE = os.getenv("DEVICE", "cuda")              # 必须用 cuda 才能快
+MODEL_SIZE = os.getenv("MODEL_SIZE", "medium")
+DEVICE = os.getenv("DEVICE", "cuda")
 DEFAULT_COMPUTE_TYPE = "int8_float16" if DEVICE == "cuda" else "int8"
 COMPUTE_TYPE = os.getenv("COMPUTE_TYPE", DEFAULT_COMPUTE_TYPE)
-
-# LLM 设置
 LLM_MODEL = os.getenv("LLM_MODEL", "zai-org/GLM-4.6")
+CAPTURE_OFFSET = float(os.getenv("CAPTURE_OFFSET", "5.0"))
 
-# 截图优化设置
-CAPTURE_OFFSET = float(os.getenv("CAPTURE_OFFSET", "5.0"))  # 默认向后偏移 5 秒
-# ===========================================
+# 线程安全的全局 Whisper 模型缓存
+_MODEL_LOCK = threading.Lock()
+_MODEL_CACHE: dict[str, WhisperModel] = {}
 
-# 全局模型缓存，避免重复加载
-_MODEL_CACHE = {}
+_ALLOWED_WHISPER_MODELS = frozenset(
+    {
+        "tiny",
+        "tiny.en",
+        "base",
+        "base.en",
+        "small",
+        "small.en",
+        "medium",
+        "medium.en",
+        "large-v1",
+        "large-v2",
+        "large-v3",
+        "large",
+        "distil-large-v2",
+        "distil-large-v3",
+        "distil-medium.en",
+        "distil-small.en",
+        "turbo",
+        "large-v3-turbo",
+    }
+)
+
+
+def _strip_code_fences(text: str) -> str:
+    """去除 LLM 输出首尾的 Markdown 代码块围栏。"""
+    t = (text or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.IGNORECASE)
+        t = re.sub(r"\s*```$", "", t)
+    return t.strip()
+
+
+def _extract_json_object(text: str) -> str:
+    """截取最外层花括号包裹的 JSON 文本片段。"""
+    if not text:
+        return ""
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return ""
+    return text[start : end + 1]
+
+
+def _escape_newlines_in_strings(text: str) -> str:
+    """将 JSON 字符串字面量内未转义的换行符/制表符转为合法转义序列。"""
+    if not text:
+        return ""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                out.append(ch)
+                esc = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                esc = True
+                continue
+            if ch == '"':
+                in_str = False
+                out.append(ch)
+                continue
+            if ch in ("\n", "\r"):
+                out.append("\\n")
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+            out.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+            out.append(ch)
+    return "".join(out)
+
+
+def _repair_json_structure(text: str) -> str:
+    """仅修复尾随逗号、控制字符与字符串内未转义换行，不盲目破坏中文双引号。"""
+    t = (text or "").strip().replace("\ufeff", "")
+    if not t:
+        return t
+    t = _escape_newlines_in_strings(t)
+    t = re.sub(r",\s*([}\]])", r"\1", t)
+    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", t)
+    return t.strip()
+
+
+def _repair_json_with_quotes(text: str) -> str:
+    """兜底修复：仅当结构修复仍无法解析时，再尝试将全角弯引号替换为半角引号。"""
+    t = _repair_json_structure(text)
+    if not t:
+        return t
+    return t.replace("“", '"').replace("”", '"').replace("’", "'").replace("‘", "'")
+
+
+def _parse_json_best_effort(text: str):
+    """按安全优先级依次尝试解析 LLM 返回的 JSON 内容。"""
+    base = _strip_code_fences(text)
+    extracted = _extract_json_object(base)
+    candidates = [
+        base,
+        extracted,
+        _escape_newlines_in_strings(base),
+        _escape_newlines_in_strings(extracted),
+        _repair_json_structure(base),
+        _repair_json_structure(extracted),
+        _repair_json_with_quotes(base),
+        _repair_json_with_quotes(extracted),
+    ]
+
+    parse_error = None
+    seen: set[str] = set()
+    for candidate in candidates:
+        c = (candidate or "").strip()
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        try:
+            return json.loads(c)
+        except Exception as exc:
+            parse_error = exc
+    raise parse_error or ValueError("empty json content")
+
+
+def _validate_whisper_model(model_size: str) -> str:
+    """校验 Whisper 模型名称白名单或本地预下载目录，防止任意路径/仓库注入。"""
+    candidate = (model_size or "").strip() or "medium"
+    if candidate in _ALLOWED_WHISPER_MODELS:
+        return candidate
+    allowed_local_dir = os.path.realpath(os.path.join(os.getcwd(), "model", "whisper"))
+    if os.path.realpath(candidate) == allowed_local_dir and os.path.isdir(allowed_local_dir):
+        return allowed_local_dir
+    raise ValueError(f"不支持的 Whisper 模型规格: {candidate}")
+
 
 class FastVideoAnalyzer:
+    """视频快速转录、LLM 结构化总结与关键帧提取执行器。"""
+
     def __init__(self, video_path, output_dir, config=None, progress_callback=None, selected_images=None):
-        self.video_path = video_path
+        self.video_path = str(video_path or "")
         self.output_dir = output_dir
         self.progress_callback = progress_callback
         self.selected_images = selected_images or []
-        
-        # 尝试从数据库加载最新配置
-        db_config = {}
-        try:
-            from leader_api.mysql_store import load_app_config
-            db_config = load_app_config() or {}
-        except ImportError:
-            pass # 可能不在 leader_api 环境下运行
-        except Exception as e:
-            print(f">>> [Warning] Load DB config failed: {e}")
 
-        # 辅助函数：优先级 config > db_config > env > default
-        def get_conf(key, env_key, default):
-            # 1. Check passed config
-            if config and config.get(key) is not None:
+        # 仅在未传入 config 时回退查询数据库，避免路由层与引擎层重复查库
+        db_config: dict = {}
+        if not config:
+            try:
+                from leader_api.mysql_store import load_app_config, mysql_enabled
+
+                if mysql_enabled():
+                    db_config = load_app_config() or {}
+            except Exception as exc:
+                print(f">>> [Warning] Load DB config failed: {exc}")
+
+        def _get_conf(key: str, env_key: str, default):
+            if config and config.get(key) is not None and str(config.get(key)).strip().lower() not in ("", "null", "none", "undefined"):
                 return config[key]
-            # 2. Check DB config (lowercase keys usually)
-            if db_config.get(key) is not None:
+            if db_config.get(key) is not None and str(db_config.get(key)).strip().lower() not in ("", "null", "none", "undefined"):
                 return db_config[key]
-            # 3. Check Env
             val = os.getenv(env_key)
-            if val is not None:
+            if val is not None and val.strip():
                 return val
-            # 4. Default
             return default
 
-        # 解析配置
+        raw_offset = _get_conf("capture_offset", "CAPTURE_OFFSET", CAPTURE_OFFSET)
+        try:
+            capture_offset = float(raw_offset)
+        except (TypeError, ValueError):
+            capture_offset = 5.0
+
         self.config = {
-            "openai_api_key": get_conf("openai_api_key", "OPENAI_API_KEY", OPENAI_API_KEY),
-            "openai_base_url": get_conf("openai_base_url", "OPENAI_BASE_URL", OPENAI_BASE_URL),
-            "llm_model": get_conf("llm_model", "LLM_MODEL", LLM_MODEL),
-            "model_size": get_conf("model_size", "MODEL_SIZE", MODEL_SIZE),
-            "device": get_conf("device", "DEVICE", DEVICE),
-            "compute_type": get_conf("compute_type", "COMPUTE_TYPE", COMPUTE_TYPE),
-            "capture_offset": float(get_conf("capture_offset", "CAPTURE_OFFSET", CAPTURE_OFFSET)),
-            
-            # Additional DB configs (optional)
-            "ocr_engine": get_conf("ocr_engine", "OCR_ENGINE", "vl"),
-            "vl_model": get_conf("vl_model", "VL_MODEL", "Pro/Qwen/Qwen2-VL-7B-Instruct"),
-            "vl_base_url": get_conf("vl_base_url", "VL_BASE_URL", "https://api.siliconflow.cn/v1"),
-            "vl_api_key": get_conf("vl_api_key", "VL_API_KEY", ""),
+            "openai_api_key": _get_conf("openai_api_key", "OPENAI_API_KEY", OPENAI_API_KEY),
+            "openai_base_url": _get_conf("openai_base_url", "OPENAI_BASE_URL", OPENAI_BASE_URL),
+            "llm_model": _get_conf("llm_model", "LLM_MODEL", LLM_MODEL),
+            "model_size": _get_conf("model_size", "MODEL_SIZE", MODEL_SIZE),
+            "device": _get_conf("device", "DEVICE", DEVICE),
+            "compute_type": _get_conf("compute_type", "COMPUTE_TYPE", COMPUTE_TYPE),
+            "capture_offset": capture_offset,
+            "ocr_engine": _get_conf("ocr_engine", "OCR_ENGINE", "vl"),
+            "vl_model": _get_conf("vl_model", "VL_MODEL", "Pro/Qwen/Qwen2-VL-7B-Instruct"),
+            "vl_base_url": _get_conf("vl_base_url", "VL_BASE_URL", "https://api.siliconflow.cn/v1"),
+            "vl_api_key": _get_conf("vl_api_key", "VL_API_KEY", ""),
+            "source_title": (config.get("source_title") if isinstance(config, dict) else "") or "",
         }
-        
-        # 如果传入了自定义配置，则覆盖默认值 (Legacy logic, kept for compatibility but redundant with get_conf)
-        if config:
-            for k, v in config.items():
-                if v is not None and str(v).strip():
-                    self.config[k] = v
-            
-        # 检查本地是否有预下载的 Whisper 模型
+
         local_whisper_path = os.path.join(os.getcwd(), "model", "whisper")
         if self.config["model_size"] == "medium" and os.path.exists(os.path.join(local_whisper_path, "model.bin")):
-            print(f">>> 检测到本地预下载模型: {local_whisper_path}")
             self.config["model_size"] = local_whisper_path
 
         self.client = OpenAI(
-            api_key=self.config["openai_api_key"], 
-            base_url=self.config["openai_base_url"]
+            api_key=self.config["openai_api_key"],
+            base_url=self.config["openai_base_url"],
         )
-        
-        # DEBUG LOG
-        key = self.config["openai_api_key"]
-        masked = f"{key[:8]}...{key[-4:]}" if key and len(key) > 12 else "EMPTY"
-        print(f">>> FastVideoAnalyzer Config: Key={masked}, BaseURL={self.config['openai_base_url']}, Model={self.config['llm_model']}")
-        
+
         os.makedirs(self.output_dir, exist_ok=True)
         self.img_dir = os.path.join(self.output_dir, "images")
         os.makedirs(self.img_dir, exist_ok=True)
 
-    def get_model(self):
-        """
-        单例模式获取 ASR 模型
-        """
-        m_key = f"{self.config['model_size']}_{self.config['device']}_{self.config['compute_type']}"
-        if m_key not in _MODEL_CACHE:
+    def close(self) -> None:
+        """显式关闭底层 OpenAI HTTP 连接池。"""
+        try:
+            if self.client is not None:
+                self.client.close()
+        except Exception:
+            pass
+
+    def get_model(self) -> WhisperModel:
+        """线程安全地获取或懒加载 Faster-Whisper 模型单例。"""
+        safe_model = _validate_whisper_model(self.config["model_size"])
+        m_key = f"{safe_model}_{self.config['device']}_{self.config['compute_type']}"
+        if m_key in _MODEL_CACHE:
+            return _MODEL_CACHE[m_key]
+
+        with _MODEL_LOCK:
+            if m_key in _MODEL_CACHE:
+                return _MODEL_CACHE[m_key]
             self.log(f">>> 正在初始化 Whisper 模型 ({m_key})...")
             _MODEL_CACHE[m_key] = WhisperModel(
-                self.config['model_size'], 
-                device=self.config['device'], 
-                compute_type=self.config['compute_type']
+                safe_model,
+                device=self.config["device"],
+                compute_type=self.config["compute_type"],
             )
-        return _MODEL_CACHE[m_key]
+            return _MODEL_CACHE[m_key]
 
-    def extract_audio_stream_copy(self):
-        """
-        【极致优化】不转码，直接拷贝音频流。
-        速度比转 MP3 快 10-20 倍。
-        """
-        print(">>> 1. 快速抽取音频流...")
-        # 尝试使用 m4a (AAC流通常存为m4a)
+    def extract_audio_stream_copy(self) -> str:
+        """优先无损拷贝音频流，失败时自动回退至 MP3 转码。"""
         audio_path = os.path.join(self.output_dir, "temp_audio.m4a")
-        
         try:
             (
-                ffmpeg
-                .input(self.video_path)
-                .output(audio_path, acodec='copy', map='a', loglevel="error", y=None)
-                .run(cmd=ffmpeg_exe if 'ffmpeg_exe' in globals() else 'ffmpeg')
+                ffmpeg.input(self.video_path)
+                .output(audio_path, acodec="copy", map="a", loglevel="error", y=None)
+                .run(cmd=_FFMPEG_BIN)
             )
             return audio_path
-        except Exception as e:
-            print(f"直接流拷贝失败，回退到转码模式: {e}")
-            # 回退到标准 MP3 转码
+        except Exception as exc:
+            print(f"直接流拷贝失败，回退到转码模式: {exc}")
             audio_path = os.path.join(self.output_dir, "temp_audio.mp3")
             (
-                ffmpeg
-                .input(self.video_path)
-                .output(audio_path, acodec='libmp3lame', q=4, loglevel="error", y=None)
-                .run(cmd=ffmpeg_exe if 'ffmpeg_exe' in globals() else 'ffmpeg')
+                ffmpeg.input(self.video_path)
+                .output(audio_path, acodec="libmp3lame", q=4, loglevel="error", y=None)
+                .run(cmd=_FFMPEG_BIN)
             )
             return audio_path
 
-
-    def has_video_stream(self):
+    def has_video_stream(self) -> bool:
+        """探测媒体源是否包含有效视频画面流。"""
+        cap = None
         try:
-            print(f">>> Checking video stream for: {self.video_path}")
             cap = cv2.VideoCapture(self.video_path)
             if not cap.isOpened():
-                print(f"DEBUG: cv2.VideoCapture failed to open {self.video_path}")
-                cap.release()
                 return False
-            
             fps = cap.get(cv2.CAP_PROP_FPS)
             frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
             width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
             height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
-            cap.release()
-            
-            print(f"DEBUG: Video Probe: fps={fps}, frames={frame_count}, w={width}, h={height}")
-
-            # 宽松检查：如果分辨率正常，通常就是视频
             if width > 0 and height > 0:
                 return True
-
-            if not fps or fps <= 0.1:
-                return False
-            if not frame_count or frame_count <= 0:
-                return False
-            return True
-        except Exception as e:
-            print(f"DEBUG: has_video_stream exception: {e}")
+            return bool(fps and fps > 0.1 and frame_count and frame_count > 0)
+        except Exception:
             return False
+        finally:
+            if cap is not None:
+                cap.release()
 
-    def capture_frame(self, timestamp, output_subfolder="courseware"):
-        """截取指定时间戳的帧"""
-        print(f">>> 截取帧 at {timestamp}s...")
+    def capture_frame(self, timestamp: float, output_subfolder: str = "courseware") -> str | None:
+        """截取指定时间戳的视频帧并保存为 JPEG（修复 fps==0 与越界问题）。"""
         cw_dir = os.path.join(self.output_dir, output_subfolder)
         os.makedirs(cw_dir, exist_ok=True)
-        
+
         cap = cv2.VideoCapture(self.video_path)
         if not cap.isOpened():
-            print("Error: Could not open video.")
             return None
 
-        # Calculate frame number
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        frame_no = int(timestamp * fps)
-        
-        print(f"DEBUG: fps={fps}, total_frames={total_frames}, target_timestamp={timestamp}, target_frame={frame_no}")
-        
-        if frame_no >= total_frames:
-             print(f"Warning: Timestamp {timestamp}s is out of bounds (max {total_frames/fps:.2f}s). Clamping to last frame.")
-             frame_no = int(total_frames - 1)
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            total_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+            safe_ts = max(0.0, float(timestamp or 0.0))
 
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-        
-        ret, frame = cap.read()
-        cap.release()
-        
-        if not ret:
-            print("Error: Could not read frame.")
+            if fps > 0.1 and total_frames > 0:
+                frame_no = int(safe_ts * fps)
+                if frame_no >= total_frames:
+                    frame_no = max(0, int(total_frames - 1))
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+            else:
+                cap.set(cv2.CAP_PROP_POS_MSEC, safe_ts * 1000.0)
+
+            ret, frame = cap.read()
+        finally:
+            cap.release()
+
+        if not ret or frame is None:
             return None
 
-        # Save frame
-        filename = f"manual_{int(timestamp * 1000)}.jpg"
+        filename = f"manual_{int(safe_ts * 1000)}.jpg"
         filepath = os.path.join(cw_dir, filename)
-        cv2.imwrite(filepath, frame)
-        
+        if not cv2.imwrite(filepath, frame):
+            return None
         return os.path.join(output_subfolder, filename)
 
-    def fast_transcribe(self, audio_path):
-        """
-        【极致优化】整段识别 + VAD 过滤 + 贪婪解码
-        """
-        model_size = self.config["model_size"]
-        device = self.config["device"]
-        compute_type = self.config["compute_type"]
-        
-        # print(f">>> 2. 加载 Whisper 模型 ({model_size}) on {device}...")
+    def fast_transcribe(self, audio_path: str) -> str:
+        """使用 VAD 过滤与贪婪解码快速完成语音转写。"""
         try:
-            # 使用 get_model 获取缓存的模型，避免重复加载和销毁导致的崩溃
             model = self.get_model()
-        except Exception as e:
-            print(f"模型加载失败 (可能是 CUDA 不可用): {e}")
-            print("尝试切换到 CPU 模式...")
-            # 如果 CUDA 失败，强制切换配置并重试
+        except Exception as exc:
+            print(f"模型加载失败，尝试回退 CPU 模式: {exc}")
             self.config["device"] = "cpu"
             self.config["compute_type"] = "int8"
             model = self.get_model()
 
-        print(">>> 正在进行 ASR 加速转录...")
-        # vad_filter=True: 跳过静音，极大提升速度
-        # beam_size=1: 贪婪解码，比默认 5 快很多，精度略降但足够做总结
-        segments, info = model.transcribe(
-            audio_path, 
-            beam_size=1, 
+        segments, _ = model.transcribe(
+            audio_path,
+            beam_size=1,
             vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=500)
+            vad_parameters=dict(min_silence_duration_ms=500),
         )
 
         full_text_list = []
@@ -269,34 +385,24 @@ class FastVideoAnalyzer:
             text = segment.text.strip()
             if text:
                 full_text_list.append(f"[{start}s] {text}")
-        
-        print(f">>> 转录完成，共 {len(full_text_list)} 句字幕。")
         return "\n".join(full_text_list)
 
-    def _describe_images(self):
+    def _describe_images(self) -> str:
+        """调用视觉语言模型为选中的课件截图生成补充文本上下文。"""
         if not self.selected_images:
             return ""
-        
-        print(f">>> Processing {len(self.selected_images)} selected images for context...")
-        
-        # Use VL model to describe images
+
         vl_model = self.config.get("vl_model", "Pro/Qwen/Qwen2-VL-7B-Instruct")
         vl_base_url = self.config.get("vl_base_url", "https://api.siliconflow.cn/v1")
         vl_api_key = self.config.get("vl_api_key") or self.config.get("openai_api_key")
-        
         if not vl_api_key:
-            print("Warning: No API key for VL model.")
             return ""
 
-        descriptions = []
-        try:
-            # Use a separate client for VL if needed, or reuse if same base_url (but usually VL has different config)
-            # Here we create a new client to be safe with VL config
-            client = OpenAI(api_key=vl_api_key, base_url=vl_base_url)
-            
+        descriptions: list[str] = []
+        with OpenAI(api_key=vl_api_key, base_url=vl_base_url) as client:
             for idx, img_url in enumerate(self.selected_images):
                 try:
-                    self.log(f"Analyzing image {idx+1}/{len(self.selected_images)}...")
+                    self.log(f"Analyzing image {idx + 1}/{len(self.selected_images)}...")
                     response = client.chat.completions.create(
                         model=vl_model,
                         messages=[
@@ -304,42 +410,32 @@ class FastVideoAnalyzer:
                                 "role": "user",
                                 "content": [
                                     {"type": "image_url", "image_url": {"url": img_url}},
-                                    {"type": "text", "text": "Describe this image in detail, focusing on text and key visual elements related to the presentation/content."}
-                                ]
+                                    {
+                                        "type": "text",
+                                        "text": "Describe this image in detail, focusing on text and key visual elements related to the presentation/content.",
+                                    },
+                                ],
                             }
                         ],
-                        max_tokens=500
+                        max_tokens=500,
                     )
-                    desc = response.choices[0].message.content
-                    descriptions.append(f"Image {idx+1} Content: {desc}")
-                except Exception as e:
-                    print(f"Failed to describe image {img_url}: {e}")
-                    
-        except Exception as e:
-            print(f"VL Client init failed: {e}")
-            
+                    desc = response.choices[0].message.content or ""
+                    if desc:
+                        descriptions.append(f"Image {idx + 1} Content: {desc}")
+                except Exception as exc:
+                    print(f"Failed to describe image {img_url}: {exc}")
+
         if descriptions:
             return "\n\n[Visual Context from Selected Courseware Images]:\n" + "\n".join(descriptions) + "\n"
         return ""
 
-    def analyze_segments_with_llm(self, transcript):
-        """
-        让 AI 决定分段点和总结。
-        要求 AI 返回 JSON 格式，包含时间点、小标题、摘要。
-        """
-        print(">>> 3. 发送给 LLM 进行逻辑分段与规划...")
-        
-        # Check for selected images and generate descriptions
+    def analyze_segments_with_llm(self, transcript: str):
+        """调用 LLM 将字幕转化为结构化章节分段、知识表与专业术语 JSON。"""
         image_context = self._describe_images()
         if image_context:
             self.log(">>> 已生成图片上下文，将合并到 Prompt 中...")
-        
-        source_title = ""
-        try:
-            source_title = str(self.config.get("source_title") or "").strip()
-        except Exception:
-            source_title = ""
-        
+
+        source_title = str(self.config.get("source_title") or "").strip()
         system_prompt = (
             "你是一个专业的教育内容创作者和视频分析专家。我将提供带有时间戳的视频字幕。"
             "请将其转化为一份结构精美、易于学习的“深度学习笔记”。"
@@ -370,14 +466,13 @@ class FastVideoAnalyzer:
             "}"
         )
 
-        # 截断过长文本，防止 token 溢出 (视模型能力调整)
         user_input = transcript[:15000]
         if source_title:
             user_input += "\n\n[原始标题参考]\n" + source_title + "\n"
         if image_context:
-             user_input += image_context
+            user_input += image_context
 
-        models = []
+        models: list[str] = []
         primary_model = self.config.get("llm_model")
         if primary_model:
             models.append(primary_model)
@@ -389,97 +484,8 @@ class FastVideoAnalyzer:
         last_preview = ""
         for model_name in models:
             try:
-                def _strip_code_fences(text: str) -> str:
-                    t = (text or "").strip()
-                    if not t:
-                        return t
-                    if t.startswith("```"):
-                        t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.IGNORECASE)
-                        t = re.sub(r"\s*```$", "", t)
-                    return t.strip()
-
-                def _extract_json_object(text: str) -> str:
-                    if not text:
-                        return ""
-                    start = text.find("{")
-                    end = text.rfind("}")
-                    if start == -1 or end == -1 or end <= start:
-                        return ""
-                    return text[start : end + 1]
-
-                def _escape_newlines_in_strings(text: str) -> str:
-                    if not text:
-                        return ""
-                    out = []
-                    in_str = False
-                    esc = False
-                    for ch in text:
-                        if in_str:
-                            if esc:
-                                out.append(ch)
-                                esc = False
-                                continue
-                            if ch == "\\":
-                                out.append(ch)
-                                esc = True
-                                continue
-                            if ch == '"':
-                                in_str = False
-                                out.append(ch)
-                                continue
-                            if ch in ("\n", "\r"):
-                                out.append("\\n")
-                                continue
-                            if ch == "\t":
-                                out.append("\\t")
-                                continue
-                            out.append(ch)
-                        else:
-                            if ch == '"':
-                                in_str = True
-                            out.append(ch)
-                    return "".join(out)
-
-                def _repair_json_text(text: str) -> str:
-                    t = (text or "").strip()
-                    if not t:
-                        return t
-                    t = t.replace("\ufeff", "")
-                    t = t.replace("“", '"').replace("”", '"').replace("’", "'").replace("‘", "'")
-                    t = _escape_newlines_in_strings(t)
-                    t = re.sub(r",\s*([}\]])", r"\1", t)
-                    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", t)
-                    return t.strip()
-
-                def _parse_json_best_effort(text: str):
-                    candidates = []
-                    base = _strip_code_fences(text)
-                    candidates.append(base)
-                    extracted = _extract_json_object(base)
-                    if extracted and extracted != base:
-                        candidates.append(extracted)
-                    candidates.append(_escape_newlines_in_strings(base))
-                    if extracted:
-                        candidates.append(_escape_newlines_in_strings(extracted))
-                    candidates.append(_repair_json_text(base))
-                    if extracted:
-                        candidates.append(_repair_json_text(extracted))
-
-                    parse_error = None
-                    for c in candidates:
-                        c = (c or "").strip()
-                        if not c:
-                            continue
-                        try:
-                            return json.loads(c)
-                        except Exception as e:
-                            parse_error = e
-                    raise parse_error or ValueError("empty json content")
-
                 def _call(with_response_format: bool):
-                    kwargs = {}
-                    if with_response_format:
-                        kwargs["response_format"] = {"type": "json_object"}
+                    kwargs = {"response_format": {"type": "json_object"}} if with_response_format else {}
                     return self.client.chat.completions.create(
                         model=model_name,
                         messages=[
@@ -489,7 +495,6 @@ class FastVideoAnalyzer:
                         **kwargs,
                     )
 
-                response = None
                 try:
                     response = _call(with_response_format=True)
                 except Exception:
@@ -498,129 +503,122 @@ class FastVideoAnalyzer:
                 content = (response.choices[0].message.content or "").strip()
                 try:
                     return _parse_json_best_effort(content)
-                except Exception as e:
+                except Exception as parse_exc:
                     last_preview = re.sub(r"\s+", " ", content)[:600]
-                    raise e
-            except Exception as e:
-                last_error = e
+                    raise parse_exc
+            except Exception as exc:
+                last_error = exc
                 continue
+
         if last_preview:
             print(f"LLM 输出片段: {last_preview}")
         print(f"LLM 调用失败: {last_error}")
         return None
 
-    def capture_best_frame(self, timestamp, output_name):
-        """
-        【优化版】多点采样筛选最佳帧
-        在起始点后的一段窗口内寻找“信息量最大”（方差最高）的一帧，避免截到转场或黑屏
-        """
+    def _ffmpeg_grab_frame(self, ts: float, output_name: str) -> bool:
+        """调用已解析的 ffmpeg 二进制按时间戳抓帧，附带超时保护与路径安全检查。"""
+        if self.video_path.startswith("-"):
+            return False
+        try:
+            args = [
+                _FFMPEG_BIN,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                str(max(0.0, ts)),
+                "-i",
+                self.video_path,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "4",
+                "-y",
+                output_name,
+            ]
+            result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            return result.returncode == 0 and os.path.exists(output_name) and os.path.getsize(output_name) > 0
+        except Exception:
+            return False
+
+    def capture_best_frame(self, timestamp: float, output_name: str) -> str | None:
+        """在指定时间戳窗口内多点采样，挑选拉普拉斯清晰度最高的一帧。"""
         cap = cv2.VideoCapture(self.video_path)
         if not cap.isOpened():
-            return None
-            
+            return output_name if self._ffmpeg_grab_frame(float(timestamp), output_name) else None
+
         best_frame = None
-        max_variance = -1
-        
-        # 采样点：起始时间 + 偏移量，以及偏移量前后的点
-        # 目的：跳过说话前奏，寻找画面稳定的瞬间
+        max_variance = -1.0
         base_ts = float(timestamp) + self.config["capture_offset"]
-        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
-        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
-        duration_s = (frame_count / fps) if fps > 0.1 and frame_count > 1 else None
+        duration_s = None
         end_guard = 0.25
-        if duration_s is not None and duration_s > end_guard:
-            base_ts = max(0.0, min(base_ts, duration_s - end_guard))
 
-        sample_offsets = [-1.0, 0.0, 1.5, 3.0]  # 采样范围：相对于 base_ts
-        if duration_s is not None and duration_s > end_guard:
-            if base_ts + max(sample_offsets) > duration_s - end_guard:
-                sample_offsets = [-3.0, -1.5, -0.5, 0.0]
-        
-        for offset in sample_offsets:
-            target_ts = base_ts + offset
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+            frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+            duration_s = (frame_count / fps) if fps > 0.1 and frame_count > 1 else None
             if duration_s is not None and duration_s > end_guard:
-                target_ts = max(0.0, min(target_ts, duration_s - end_guard))
-            if target_ts < 0:
-                continue
-            
-            cap.set(cv2.CAP_PROP_POS_MSEC, target_ts * 1000)
-            ret, frame = cap.read()
-            if ret:
-                # 计算拉普拉斯方差（Laplacian Variance）作为画面丰富度/清晰度的指标
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                variance = cv2.Laplacian(gray, cv2.CV_64F).var()
-                
-                if variance > max_variance:
-                    max_variance = variance
-                    best_frame = frame
-        
-        cap.release()
-        if best_frame is not None:
-            cv2.imwrite(output_name, best_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            return output_name
+                base_ts = max(0.0, min(base_ts, duration_s - end_guard))
 
-        def _ffmpeg_grab(ts: float) -> bool:
-            try:
-                args = [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-ss",
-                    str(max(0.0, ts)),
-                    "-i",
-                    self.video_path,
-                    "-frames:v",
-                    "1",
-                    "-q:v",
-                    "4",
-                    "-y",
-                    output_name,
-                ]
-                r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                return r.returncode == 0 and os.path.exists(output_name) and os.path.getsize(output_name) > 0
-            except Exception:
-                return False
+            sample_offsets = [-1.0, 0.0, 1.5, 3.0]
+            if duration_s is not None and duration_s > end_guard and base_ts + max(sample_offsets) > duration_s - end_guard:
+                sample_offsets = [-3.0, -1.5, -0.5, 0.0]
+
+            for offset in sample_offsets:
+                target_ts = base_ts + offset
+                if duration_s is not None and duration_s > end_guard:
+                    target_ts = max(0.0, min(target_ts, duration_s - end_guard))
+                if target_ts < 0:
+                    continue
+                cap.set(cv2.CAP_PROP_POS_MSEC, target_ts * 1000.0)
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    variance = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                    if variance > max_variance:
+                        max_variance = variance
+                        best_frame = frame
+        finally:
+            cap.release()
+
+        if best_frame is not None and cv2.imwrite(output_name, best_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85]):
+            return output_name
 
         fallback_ts = base_ts
         if duration_s is not None and duration_s > end_guard:
             fallback_ts = max(0.0, min(fallback_ts, duration_s - end_guard))
-        if _ffmpeg_grab(fallback_ts):
+        if self._ffmpeg_grab_frame(fallback_ts, output_name):
             return output_name
-        if _ffmpeg_grab(max(0.0, fallback_ts - 1.0)):
+        if self._ffmpeg_grab_frame(max(0.0, fallback_ts - 1.0), output_name):
             return output_name
-
-        if duration_s is not None:
-            print(f"无法在 {timestamp}s 附近截取有效帧（视频时长≈{duration_s:.2f}s，capture_offset={self.config.get('capture_offset')}）")
-        else:
-            print(f"无法在 {timestamp}s 附近截取有效帧")
         return None
 
-    def parallel_screenshots(self, segments):
-        """
-        【速度优化】多线程并发截取图片
-        """
-        print(f">>> 4. 并行截取 {len(segments)} 张关键帧...")
-        
-        tasks = []
-        with ThreadPoolExecutor(max_workers=8) as executor:
+    def parallel_screenshots(self, segments: list) -> None:
+        """多线程并行截取关键帧；仅在截图成功落盘后才写入 image_path，避免生成 404 坏链。"""
+        if not isinstance(segments, list) or not segments:
+            return
+        max_workers = min(4, len(segments))
+        submitted: list[tuple[dict, str, object]] = []
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for i, seg in enumerate(segments):
                 if not isinstance(seg, dict) or "timestamp" not in seg:
                     continue
                 ts = seg["timestamp"]
                 img_name = f"keyframe_{i:02d}_{int(ts)}s.jpg"
                 img_path = os.path.join(self.img_dir, img_name)
-                # 提交任务
-                tasks.append(executor.submit(self.capture_best_frame, ts, img_path))
-                # 将图片路径回填到数据结构中，方便生成 MD
-                seg["image_path"] = f"images/{img_name}"
-            
-            # 等待所有截图完成
-            for task in tasks:
-                task.result()
+                future = executor.submit(self.capture_best_frame, ts, img_path)
+                submitted.append((seg, f"images/{img_name}", future))
 
-    def generate_markdown(self, data, filename="final_report.md"):
-        print(">>> 5. 生成最终 Markdown 报告...")
+            for seg, rel_path, future in submitted:
+                try:
+                    captured = future.result()
+                    if captured and os.path.exists(captured):
+                        seg["image_path"] = rel_path
+                except Exception as exc:
+                    print(f"关键帧截取异常 ({rel_path}): {exc}")
+
+    def generate_markdown(self, data: dict, filename: str = "final_report.md") -> str:
+        """将结构化分析结果渲染为标准 Markdown 深度学习笔记。"""
         path = os.path.join(self.output_dir, filename)
         segments = data.get("segments", [])
         if isinstance(segments, dict):
@@ -630,41 +628,31 @@ class FastVideoAnalyzer:
                 segments = list(segments.values())
         if not isinstance(segments, list):
             segments = []
-        
+
         with open(path, "w", encoding="utf-8") as f:
-            # 1. 标题与摘要
             f.write(f"# {data.get('title', '视频深度分析报告')}\n\n")
             f.write(f"**生成时间**: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-            
             f.write("## 💡 核心摘要\n")
             f.write(f"{data.get('summary', '无摘要')}\n\n")
-            
             f.write("---\n\n")
-            
-            # 2. 详细剧情解析 (笔记流模式)
             f.write("## 🎬 教学/剧情解析\n\n")
-            
+
             for i, seg in enumerate(segments):
                 if not isinstance(seg, dict):
                     continue
                 timestamp = seg.get("timestamp", 0)
-                t_str = time.strftime('%H:%M:%S', time.gmtime(timestamp if isinstance(timestamp, (int, float)) else 0))
-                img = seg.get('image_path', '')
+                t_str = time.strftime("%H:%M:%S", time.gmtime(timestamp if isinstance(timestamp, (int, float)) else 0))
+                img = seg.get("image_path", "")
                 title = seg.get("title", "未命名段落")
-                f.write(f"### {i+1}. {title} `{t_str}`\n\n")
-                
+                f.write(f"### {i + 1}. {title} `{t_str}`\n\n")
                 if img:
                     f.write(f"![{title}]({img})\n\n")
-                
-                # 要点列表
-                points = seg.get('points', [])
-                if not isinstance(points, list):
-                    points = []
-                for pt in points:
-                    f.write(f"- {pt}\n")
+                points = seg.get("points", [])
+                if isinstance(points, list):
+                    for pt in points:
+                        f.write(f"- {pt}\n")
                 f.write("\n")
 
-            # 3. 知识小结表
             knowledge_table = data.get("knowledge_table")
             if isinstance(knowledge_table, dict):
                 knowledge_table = list(knowledge_table.values())
@@ -676,35 +664,33 @@ class FastVideoAnalyzer:
                 for item in knowledge_table:
                     if not isinstance(item, dict):
                         item = {"point": str(item), "content": "", "key_note": "", "difficulty": ""}
-                    # 确保内容中没有换行符，否则会破坏 Markdown 表格结构
-                    p = str(item.get('point', '')).replace("\n", " ")
-                    c = str(item.get('content', '')).replace("\n", " ")
-                    k = str(item.get('key_note', '')).replace("\n", " ")
-                    d = str(item.get('difficulty', '')).replace("\n", " ")
+                    p = str(item.get("point", "")).replace("\n", " ")
+                    c = str(item.get("content", "")).replace("\n", " ")
+                    k = str(item.get("key_note", "")).replace("\n", " ")
+                    d = str(item.get("difficulty", "")).replace("\n", " ")
                     f.write(f"| **{p}** | {c} | {k} | {d} |\n")
-        
         return path
 
-    def log(self, message):
+    def log(self, message: str) -> None:
+        """输出进度日志并触发外部进度回调。"""
         print(message)
         if self.progress_callback:
             self.progress_callback(message)
 
     def run(self):
+        """执行完整的音视频分析管线，并在 finally 中确保清理临时音频与 HTTP 客户端。"""
         overall_start = time.time()
-        
+        audio_path = ""
         try:
-            # 1. 极速提取音频
             self.log(">>> 1. 快速抽取音频流...")
             t0 = time.time()
             audio_path = self.extract_audio_stream_copy()
             self.log(f"   [耗时] 音频提取: {time.time() - t0:.2f} 秒")
-            
-            # 2. 极速转录
+
             t1 = time.time()
             transcript = self.fast_transcribe(audio_path)
             self.log(f"   [耗时] ASR 转录: {time.time() - t1:.2f} 秒")
-            
+
             if not transcript or not transcript.strip():
                 self.log("❌ 未检测到有效字幕，停止分析")
                 has_video = self.has_video_stream()
@@ -715,43 +701,41 @@ class FastVideoAnalyzer:
                     "knowledge_table": [],
                     "raw_transcript": "",
                     "media_type": "video" if has_video else "audio",
-                    "no_subtitles": True
+                    "no_subtitles": True,
                 }
-            
-            # 3. AI 规划分段 (核心逻辑)
+
             t2 = time.time()
             ai_analysis = self.analyze_segments_with_llm(transcript)
             self.log(f"   [耗时] LLM 分析: {time.time() - t2:.2f} 秒")
-            
+
             if ai_analysis:
                 has_video = self.has_video_stream()
                 ai_analysis["media_type"] = "video" if has_video else "audio"
-                # 4. 并行截图
                 if has_video:
                     t3 = time.time()
                     self.parallel_screenshots(ai_analysis.get("segments", []))
                     self.log(f"   [耗时] 并行截图: {time.time() - t3:.2f} 秒")
-                
-                # 5. 输出报告
+
                 t4 = time.time()
-                md_path = self.generate_markdown(ai_analysis)
+                self.generate_markdown(ai_analysis)
                 self.log(f"   [耗时] 报告生成: {time.time() - t4:.2f} 秒")
-                
                 self.log(f"\n✅ 全部完成！总耗时: {time.time() - overall_start:.2f} 秒")
-                
-                # 清理临时音频
-                if os.path.exists(audio_path):
-                    os.remove(audio_path)
-                
-                # 在结果中包含原始转录内容
                 ai_analysis["raw_transcript"] = transcript
                 return ai_analysis
-            else:
-                self.log("❌ LLM 分析失败，无法生成报告")
-                return None
-        except Exception as e:
-            self.log(f"运行过程中发生错误: {e}")
+
+            self.log("❌ LLM 分析失败，无法生成报告")
             return None
+        except Exception as exc:
+            self.log(f"运行过程中发生错误: {exc}")
+            return None
+        finally:
+            if audio_path and os.path.exists(audio_path):
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
+            self.close()
+
 
 if __name__ == "__main__":
     if not os.path.exists(VIDEO_PATH):

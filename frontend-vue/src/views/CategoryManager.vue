@@ -346,7 +346,8 @@ const openCreateFolderModal = () => {
 
 const openEditFolderModal = (node) => {
   folderModalType.value = 'edit'
-  folderForm.value = { name: node.name, parent_id: null, id: node.id } // Parent ID handling is tricky with tree select recursion, simplified for now
+  // 保留节点原有的 parent_id，避免编辑子分类时意外被重置为根分类
+  folderForm.value = { name: node.name, parent_id: node.parent_id ?? null, id: node.id }
   folderModalVisible.value = true
 }
 
@@ -365,6 +366,10 @@ const handleFolderContext = (action, node) => {
 const handleFolderSubmit = async () => {
   try {
     const isEdit = folderModalType.value === 'edit'
+    if (isEdit && folderForm.value.parent_id === folderForm.value.id) {
+      Message.warning('不能将分类自身设为上级分类')
+      return
+    }
     const url = isEdit 
       ? `${backendBaseUrl.value}/folders/${folderForm.value.id}` 
       : `${backendBaseUrl.value}/folders`
@@ -380,7 +385,10 @@ const handleFolderSubmit = async () => {
       })
     })
     
-    if (!res.ok) throw new Error('Operation failed')
+    if (!res.ok) {
+      const errData = await res.json().catch(() => null)
+      throw new Error(errData?.detail || 'Operation failed')
+    }
     
     Message.success(isEdit ? '更新成功' : '创建成功')
     folderModalVisible.value = false

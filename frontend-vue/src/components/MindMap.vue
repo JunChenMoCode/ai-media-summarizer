@@ -3,8 +3,11 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, watch, nextTick } from 'vue';
+import { ref, onMounted, onUnmounted, watch } from 'vue';
 import G6 from '@antv/g6';
+
+// 全局只注册一次自定义节点，避免组件重复挂载反复覆盖 G6 全局注册表
+let customNodeRegistered = false;
 
 const props = defineProps({
   data: {
@@ -36,8 +39,10 @@ const getThemeStyles = () => {
   };
 };
 
-// Register custom node
+// Register custom node once
 const registerCustomNode = () => {
+  if (customNodeRegistered) return;
+  customNodeRegistered = true;
   G6.registerNode('mindmap-node', {
     draw(cfg, group) {
       const styles = getThemeStyles();
@@ -269,17 +274,20 @@ const handleResize = () => {
 };
 
 let resizeObserver = null;
+let initTimer = null;
+let resizeRafId = 0;
 
 onMounted(() => {
-  // Delay slightly to ensure fonts loaded / styles ready
-  setTimeout(() => {
-     initGraph();
+  // 延迟初始化确保字体与容器样式就绪，并保存句柄在卸载时清理
+  initTimer = setTimeout(() => {
+    initTimer = null;
+    initGraph();
   }, 100);
   
-  // Use ResizeObserver for more robust size detection
   resizeObserver = new ResizeObserver(() => {
-    // Use requestAnimationFrame to avoid "ResizeObserver loop limit exceeded"
-    requestAnimationFrame(() => {
+    if (resizeRafId) cancelAnimationFrame(resizeRafId);
+    resizeRafId = requestAnimationFrame(() => {
+      resizeRafId = 0;
       handleResize();
     });
   });
@@ -291,11 +299,7 @@ onMounted(() => {
   themeObserver = new MutationObserver((mutations) => {
     mutations.forEach((mutation) => {
       if (mutation.attributeName === 'arco-theme') {
-         // Re-render or update styles
-         // Since custom node uses getThemeStyles() in draw/update, calling graph.refresh() might be needed
-         // or just updating all items.
-         // Simpler to just re-layout or update items.
-         updateGraphTheme();
+        updateGraphTheme();
       }
     });
   });
@@ -307,14 +311,25 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (initTimer) {
+    clearTimeout(initTimer);
+    initTimer = null;
+  }
+  if (resizeRafId) {
+    cancelAnimationFrame(resizeRafId);
+    resizeRafId = 0;
+  }
   if (graph) {
     graph.destroy();
+    graph = null;
   }
   if (resizeObserver) {
     resizeObserver.disconnect();
+    resizeObserver = null;
   }
   if (themeObserver) {
     themeObserver.disconnect();
+    themeObserver = null;
   }
 });
 </script>

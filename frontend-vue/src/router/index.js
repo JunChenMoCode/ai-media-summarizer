@@ -1,14 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import MainLayout from '../layouts/MainLayout.vue'
-import Dashboard from '../views/Dashboard.vue'
-import AiVideoSummary from '../views/AiVideoSummary.vue'
-import AiFileSummary from '../views/AiFileSummary.vue'
-import Video from '../views/Video.vue'
-import TaskList from '../views/TaskList.vue'
-import Settings from '../views/Settings.vue'
-import Analytics from '../views/Analytics.vue'
-import History from '../views/History.vue'
 
+// 全部业务视图采用动态路由懒加载，避免首页一次性拉取 G6/ECharts/AiEditor/Office 预览重型包
 const routes = [
   {
     path: '/',
@@ -17,55 +10,55 @@ const routes = [
       {
         path: '',
         name: 'Dashboard',
-        component: Dashboard
+        component: () => import('../views/Dashboard.vue'),
       },
       {
         path: 'settings',
         name: 'Settings',
-        component: Settings
+        component: () => import('../views/Settings.vue'),
       },
       {
         path: 'video',
         name: 'Video',
-        component: Video
+        component: () => import('../views/Video.vue'),
       },
       {
         path: 'history',
         name: 'History',
-        component: History
+        component: () => import('../views/History.vue'),
       },
       {
         path: 'tasks',
         name: 'TaskList',
-        component: TaskList
+        component: () => import('../views/TaskList.vue'),
       },
       {
         path: 'analytics',
         name: 'Analytics',
-        component: Analytics
+        component: () => import('../views/Analytics.vue'),
       },
       {
         path: 'ai-video-summary',
         name: 'AiVideoSummary',
-        component: AiVideoSummary
+        component: () => import('../views/AiVideoSummary.vue'),
       },
       {
         path: 'ai-file-summary',
         name: 'AiFileSummary',
-        component: AiFileSummary
+        component: () => import('../views/AiFileSummary.vue'),
       },
       {
         path: 'category',
         name: 'Category',
-        component: () => import('../views/CategoryManager.vue')
-      }
-    ]
-  }
+        component: () => import('../views/CategoryManager.vue'),
+      },
+    ],
+  },
 ]
 
 const router = createRouter({
   history: createWebHistory(),
-  routes
+  routes,
 })
 
 export default router

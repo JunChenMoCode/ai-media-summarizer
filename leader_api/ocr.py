@@ -1,108 +1,118 @@
+"""
+课件截图 OCR 路由与识别引擎模块（支持远程 VL 模型与本地 Tesseract）。
+
+改进要点：
+1. 接入 safe_download_bytes（放行配置内 MinIO 主机，拦截非 HTTP 协议与内网 SSRF）；
+2. 限制单批最多处理 50 张图片，并使用有界线程池并行执行，显著提速；
+3. 显式关闭 OpenAI 客户端释放连接池；
+4. 统一使用 config_service，并将同步 DB 写入下沉至线程池。
+"""
+
+from __future__ import annotations
+
+import asyncio
 import base64
+import logging
 import mimetypes
 import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote, urlparse
-from urllib.request import Request, urlopen
 
 from fastapi import APIRouter, HTTPException
 from openai import OpenAI
 
+from .config_service import build_config_model, sanitize_config
 from .models import ConfigModel, CoursewareOcrRequest
-from .mysql_store import load_app_config
+from .security import DEFAULT_MAX_IMAGE_BYTES, safe_download_bytes
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# 单次批量 OCR 请求图片数量与并发上限
+MAX_OCR_ITEMS_PER_REQUEST = 50
+OCR_MAX_WORKERS = 4
 
 
 def _encode_image_to_base64(image_path: str) -> str:
-    """
-    将本地图片编码为 base64 字符串，供 VL 模型以 data URL 形式输入。
-    """
+    """将本地图片编码为 base64 字符串。"""
     with open(image_path, "rb") as image_file:
         return base64.b64encode(image_file.read()).decode("utf-8")
 
 
-def analyze_image_with_vl_model(config: ConfigModel, image_path: str, prompt: str = "OCR:") -> str:
-    """
-    使用视觉语言模型（VL）做 OCR。
-
-    说明：
-    - 这里复用 OpenAI SDK 的 chat.completions 接口；
-    - 若配置了 VL 专用的 base_url / api_key，则优先使用；
-      否则退回到通用 openai_base_url / openai_api_key。
-    """
+def _resolve_vl_client_params(config: ConfigModel) -> tuple[str, str, str]:
+    """解析 VL 模型调用所需 (api_key, base_url, model)。"""
     api_key = config.vl_api_key if config.vl_api_key else config.openai_api_key
     base_url = config.vl_base_url if config.vl_base_url else config.openai_base_url
     model = config.vl_model
-
     if not api_key:
         raise ValueError("API Key is required for VL model")
+    return api_key, base_url, model
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+
+def analyze_image_with_vl_model(config: ConfigModel, image_path: str, prompt: str = "OCR:") -> str:
+    """使用视觉语言模型（VL）识别本地图片文本。"""
+    api_key, base_url, model = _resolve_vl_client_params(config)
     base64_image = _encode_image_to_base64(image_path)
-
     mime_type, _ = mimetypes.guess_type(image_path)
     if not mime_type or not mime_type.startswith("image"):
         mime_type = "image/jpeg"
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{base64_image}"}},
-                    {"type": "text", "text": prompt},
-                ],
-            }
-        ],
-    )
-    return response.choices[0].message.content
+    with OpenAI(api_key=api_key, base_url=base_url) as client:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{base64_image}"}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        )
+        return response.choices[0].message.content or ""
 
 
-def analyze_image_with_vl_model_bytes(config: ConfigModel, image_bytes: bytes, mime_type: str, prompt: str = "OCR:") -> str:
-    """
-    VL OCR 的 bytes 版本：用于 URL 下载到内存后直接提交给模型。
-    """
-    api_key = config.vl_api_key if config.vl_api_key else config.openai_api_key
-    base_url = config.vl_base_url if config.vl_base_url else config.openai_base_url
-    model = config.vl_model
-
-    if not api_key:
-        raise ValueError("API Key is required for VL model")
-
-    client = OpenAI(api_key=api_key, base_url=base_url)
+def analyze_image_with_vl_model_bytes(
+    config: ConfigModel,
+    image_bytes: bytes,
+    mime_type: str,
+    prompt: str = "OCR:",
+    client: OpenAI | None = None,
+) -> str:
+    """使用 VL 模型识别内存图片字节（支持复用外部 client 以减少连接建连开销）。"""
+    api_key, base_url, model = _resolve_vl_client_params(config)
     base64_image = base64.b64encode(image_bytes).decode("utf-8")
     mt = (mime_type or "").strip().lower()
     if not mt.startswith("image/"):
         mt = "image/jpeg"
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": f"data:{mt};base64,{base64_image}"}},
-                    {"type": "text", "text": prompt},
-                ],
-            }
-        ],
-    )
-    return response.choices[0].message.content
+    def _invoke(openai_client: OpenAI) -> str:
+        response = openai_client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:{mt};base64,{base64_image}"}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        )
+        return response.choices[0].message.content or ""
+
+    if client is not None:
+        return _invoke(client)
+    with OpenAI(api_key=api_key, base_url=base_url) as own_client:
+        return _invoke(own_client)
 
 
 def tesseract_ocr_file(image_path: str) -> str:
-    """
-    调用本机 tesseract 可执行文件，对图片做 OCR。
-
-    tessdata 目录选择策略：
-    - 优先读环境变量 TESSDATA_PREFIX（你当前启动命令里就设置了它）；
-    - 如果没设置，则默认使用 <cwd>/model/tessdata；
-    - 通过 `--tessdata-dir` 显式传给 tesseract，避免使用系统默认语言包路径。
-    """
+    """调用本机 tesseract CLI 识别本地图片，并设置执行超时防止子进程挂死。"""
     exe = shutil.which("tesseract")
     if not exe:
         raise RuntimeError("未找到 tesseract 可执行文件，请安装 Tesseract 并加入 PATH")
@@ -116,21 +126,15 @@ def tesseract_ocr_file(image_path: str) -> str:
     if tessdata_dir and os.path.isdir(tessdata_dir):
         cmd.extend(["--tessdata-dir", tessdata_dir])
 
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if p.returncode != 0:
-        err = (p.stderr or p.stdout or "").strip()
-        raise RuntimeError(err or f"Tesseract 运行失败，退出码 {p.returncode}")
-    return (p.stdout or "").strip()
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(err or f"Tesseract 运行失败，退出码 {proc.returncode}")
+    return (proc.stdout or "").strip()
 
 
 def tesseract_ocr_bytes(image_bytes: bytes, mime_type: str) -> str:
-    """
-    Tesseract OCR 的 bytes 版本。
-
-    说明：
-    - tesseract CLI 主要面向文件输入，所以这里用临时文件桥接；
-    - 该临时文件会在 finally 中删除，避免落盘残留。
-    """
+    """将内存图片写入临时文件并调用本地 Tesseract 识别，结束后立即清理临时文件。"""
     mt = (mime_type or "").split(";", 1)[0].strip().lower()
     suffix = ".png" if mt == "image/png" else ".jpg"
     with tempfile.NamedTemporaryFile(prefix="leader-ocr-", suffix=suffix, delete=False) as tf:
@@ -142,33 +146,15 @@ def tesseract_ocr_bytes(image_bytes: bytes, mime_type: str) -> str:
     finally:
         try:
             os.remove(tmp_path)
-        except Exception:
+        except OSError:
             pass
 
 
 def download_image_bytes(url: str) -> tuple[bytes, str]:
-    """
-    下载图片到内存并返回 (bytes, content-type)。
-
-    - OCR_IMAGE_DOWNLOAD_TIMEOUT：超时时间（秒）
-    - OCR_MAX_IMAGE_BYTES：最大下载字节数，避免错误 URL 拉爆内存
-    """
+    """安全下载图片字节（放行配置的 MinIO 主机，拦截私网 SSRF 与超大响应）。"""
     timeout_s = float(os.getenv("OCR_IMAGE_DOWNLOAD_TIMEOUT", "20"))
-    max_bytes = int(os.getenv("OCR_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urlopen(req, timeout=timeout_s) as resp:
-        content_type = (resp.headers.get("Content-Type") or "").strip()
-        buf = bytearray()
-        while True:
-            chunk = resp.read(64 * 1024)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise RuntimeError(f"图片过大: {len(buf)} bytes")
-        if not buf:
-            raise RuntimeError("图片下载为空")
-        return bytes(buf), content_type
+    max_bytes = int(os.getenv("OCR_MAX_IMAGE_BYTES", str(DEFAULT_MAX_IMAGE_BYTES)))
+    return safe_download_bytes(url, max_bytes=max_bytes, timeout=timeout_s, allow_minio_host=True)
 
 
 OCR_PROMPT = """
@@ -195,114 +181,101 @@ OCR_PROMPT = """
    - **加粗与斜体**：识别加粗（如**bold**）和斜体（如*italic*）文本，并保留其格式。 
    - **表格**：支持Markdown格式表格的识别，保留表格结构和对齐方式。 
 
-**处理标准** 
-
-- **中英混合文本识别准确率**：≥99.5%（符合GB/T 37094-2018标准）。 
-- **表格识别**：支持合并单元格检测，列宽对齐误差小于2字符。 
-- **特殊内容处理**： 
-  - 数学公式保持LaTeX格式。 
-  - 程序代码保留缩进与注释，支持Markdown格式代码块的识别。 
-  - 手写体标注[Handwritten]标签。 
-  - 对扫描件进行深度增强处理，支持多页文档整合。 
-
 **输出规范** 
-
-- **编码格式**：纯文本输出，编码为UTF-8 with BOM。 
-- **禁忌事项**：不添加识别置信度说明，不修改原始内容顺序。 
-- **渲染要求**：不要将整个输出包裹在代码块围栏（```）中；仅当原图内容本身是代码块时才保留围栏。表格请输出标准 Markdown 表格（`|` + `---` 分隔行），不要用 ASCII 画线表格。 
-- **最终要求**：输出仅为OCR后的原始文本，确保无任何附加信息，且完全保留原格式，包括Markdown代码块、标题、列表、引用、加粗与斜体等格式。 
+- 不添加识别置信度说明，不修改原始内容顺序。 
+- 不要将整个输出包裹在代码块围栏（```）中；仅当原图内容本身是代码块时才保留围栏。表格请输出标准 Markdown 表格（`|` + `---` 分隔行）。 
+- 输出仅为OCR后的原始文本，确保无任何附加信息，完全保留原格式。 
 """
+
+
+def _process_single_ocr_item(item, config: ConfigModel, engine: str, shared_client: OpenAI | None) -> dict:
+    """处理单张课件截图的下载与 OCR 识别。"""
+    try:
+        parsed = urlparse(item.url)
+        image_bytes, content_type = download_image_bytes(item.url)
+        mime_type = (content_type.split(";", 1)[0].strip() if content_type else "").lower()
+        if not mime_type.startswith("image/"):
+            guessed = mimetypes.guess_type(unquote(parsed.path or ""))[0] or ""
+            mime_type = guessed.lower() if guessed else "image/jpeg"
+
+        if engine == "tesseract":
+            text = tesseract_ocr_bytes(image_bytes, mime_type=mime_type)
+        else:
+            text = analyze_image_with_vl_model_bytes(
+                config,
+                image_bytes,
+                mime_type=mime_type,
+                prompt=OCR_PROMPT,
+                client=shared_client,
+            )
+    except Exception as exc:
+        logger.warning("OCR 识别失败 (%s): %s", item.url, exc)
+        text = f"[Error: {exc}]"
+
+    return {
+        "timestamp": float(item.timestamp),
+        "name": item.name,
+        "url": item.url,
+        "text": text,
+    }
+
+
+def _run_ocr_batch(items: list, config: ConfigModel) -> list[dict]:
+    """并发执行整批图片 OCR，并在批次结束后统一释放客户端连接池。"""
+    engine = (getattr(config, "ocr_engine", "") or "vl").strip().lower()
+    worker_count = min(OCR_MAX_WORKERS, max(1, len(items)))
+
+    shared_client: OpenAI | None = None
+    if engine != "tesseract":
+        api_key, base_url, _ = _resolve_vl_client_params(config)
+        shared_client = OpenAI(api_key=api_key, base_url=base_url)
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(_process_single_ocr_item, item, config, engine, shared_client)
+                for item in items
+            ]
+            results = [f.result() for f in futures]
+    finally:
+        if shared_client is not None:
+            shared_client.close()
+
+    results.sort(key=lambda x: x.get("timestamp", 0))
+    return results
 
 
 @router.post("/ocr_courseware")
 async def ocr_courseware(request: CoursewareOcrRequest):
-    """
-    课件 OCR 批处理接口。
-
-    输入：
-    - items: [{url, timestamp, name}, ...]
-    - config: 包含 ocr_engine（tesseract 或 vl）与对应鉴权/模型信息
-
-    输出：
-    - results: 按 timestamp 排序的 OCR 文本列表
-    """
+    """课件 OCR 批处理 HTTP 接口。"""
     items = request.items or []
     if not items:
         return {"results": []}
-
-    config_data = load_app_config()
-    if not config_data:
-        raise RuntimeError("数据库配置为空，请先在前端设置并保存")
-    config = ConfigModel(
-        openai_api_key=config_data.get("openai_api_key", ""),
-        openai_base_url=config_data.get("openai_base_url", ""),
-        llm_model=config_data.get("llm_model", ""),
-        ocr_engine=str(config_data.get("ocr_engine", "vl")),
-        vl_model=str(config_data.get("vl_model", "Pro/Qwen/Qwen2-VL-7B-Instruct")),
-        vl_base_url=str(config_data.get("vl_base_url", "https://api.siliconflow.cn/v1")),
-        vl_api_key=str(config_data.get("vl_api_key", "")),
-        model_size=config_data.get("model_size", "medium"),
-        device=config_data.get("device", "cuda"),
-        compute_type=config_data.get("compute_type", "float16"),
-        capture_offset=float(config_data.get("capture_offset", 5.0)),
-    )
-
-    def run():
-        results = []
-        engine = (getattr(config, "ocr_engine", "") or "vl").strip().lower()
-        for item in items:
-            try:
-                parsed = urlparse(item.url)
-                if parsed.scheme not in ("http", "https"):
-                    raise RuntimeError(f"不支持的图片 URL: {item.url}")
-
-                image_bytes, content_type = download_image_bytes(item.url)
-                mime_type = (content_type.split(";", 1)[0].strip() if content_type else "").lower()
-                if not mime_type.startswith("image/"):
-                    guessed = mimetypes.guess_type(unquote(parsed.path or ""))[0] or ""
-                    mime_type = guessed.lower() if guessed else "image/jpeg"
-
-                if engine == "tesseract":
-                    text = tesseract_ocr_bytes(image_bytes, mime_type=mime_type)
-                else:
-                    text = analyze_image_with_vl_model_bytes(
-                        config,
-                        image_bytes,
-                        mime_type=mime_type,
-                        prompt=OCR_PROMPT,
-                    )
-            except Exception as e:
-                print(f"OCR failed for {item.url}: {e}")
-                text = f"[Error: {e}]"
-
-            results.append(
-                {
-                    "timestamp": float(item.timestamp),
-                    "name": item.name,
-                    "url": item.url,
-                    "text": text,
-                }
-            )
-        results.sort(key=lambda x: x.get("timestamp", 0))
-        return results
+    if len(items) > MAX_OCR_ITEMS_PER_REQUEST:
+        raise HTTPException(status_code=400, detail=f"单次最多支持 {MAX_OCR_ITEMS_PER_REQUEST} 张图片 OCR")
 
     try:
-        import asyncio
+        config = await asyncio.to_thread(build_config_model, request.config, require_llm_key=False)
+        results = await asyncio.to_thread(_run_ocr_batch, items, config)
 
-        results = await asyncio.to_thread(run)
-        try:
-            video_md5 = (request.video_md5 or "").strip().lower()
-            if video_md5 and len(video_md5) == 32:
-                from .mysql_store import _sanitize_config, append_artifact_event_by_md5
+        video_md5 = (request.video_md5 or "").strip().lower()
+        if video_md5 and len(video_md5) == 32:
+            try:
+                from .mysql_store import append_artifact_event_by_md5
 
-                append_artifact_event_by_md5(
+                await asyncio.to_thread(
+                    append_artifact_event_by_md5,
                     video_md5,
                     artifact_type="courseware_ocr",
-                    content_json={"items": [i.model_dump() for i in items], "results": results},
-                    artifact_meta={"config": _sanitize_config(config.model_dump())},
+                    content_json={"items": results},
+                    artifact_meta={"config": sanitize_config(config.model_dump())},
                 )
-        except Exception:
-            pass
+            except Exception as exc:
+                logger.warning("保存课件 OCR 结果到 MySQL 失败: %s", exc)
+
         return {"results": results}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("课件 OCR 批处理失败: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
